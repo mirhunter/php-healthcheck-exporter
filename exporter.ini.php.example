@@ -1,0 +1,60 @@
+<?php
+// Copy to exporter.ini.php beside metrics.php (or to /etc/healthcheck/exporter.ini.php).
+// It's PHP, so requesting it by URL renders a blank page. Keep it chmod 640.
+// Keys are the same names as the environment variables; env vars override these.
+// Use quoted strings; keep this file `return`ing an array.
+
+return [
+    'CHECK_TIMEOUT' => '5',
+
+    // Who may fetch metrics.php (IPs and/or CIDRs, v4 or v6, comma-separated).
+    // Empty = everyone gets 403. Replace the placeholder (192.0.2.0/24 is a reserved
+    // documentation range) with your Prometheus server; avoid wide ranges.
+    'ALLOW_IPS' => '192.0.2.10',
+
+    // Behind a reverse proxy/CDN only: list YOUR proxies here, then ALLOW_IPS holds real client
+    // addresses. Leave empty when clients connect directly (the default, safest).
+    // 'TRUSTED_PROXIES' => '198.51.100.0/24',
+    // 'PROXY_HEADER'    => 'X-Forwarded-For',   // or CF-Connecting-IP, X-Real-IP
+
+    'CHECK_MYSQL' => '1',
+    'MYSQL_HOST'  => '127.0.0.1',
+    'MYSQL_PORT'  => '3306',
+    'MYSQL_USER'  => 'healthcheck',
+    'MYSQL_PASS'  => 'change-me',
+    'MYSQL_DB'    => '',
+    // Encrypt + verify the MySQL connection (recommended for anything not on 127.0.0.1).
+    // Connect by a name/IP that matches the server certificate, not "localhost".
+    // 'MYSQL_TLS'    => '1',
+    // 'MYSQL_SSL_CA' => '/path/to/ca.pem',   // omit to use the system trust store
+    // 'MYSQL_SSL_VERIFY' => '1',              // 0 = encrypt only, no verification (weaker)
+
+    // Redis: monitor it, and/or use it as a result cache so extra scrapers can't hammer the
+    // real services. Setting REDIS_HOST turns the cache on (CACHE_TTL=0 turns it off).
+    // Use a dedicated Redis/DB with a password; TLS + CACHE_SECRET if it is not local/trusted.
+    // 'CHECK_REDIS'  => '1',
+    // 'REDIS_HOST'   => '127.0.0.1',
+    // 'REDIS_PORT'   => '6379',
+    // 'REDIS_USER'   => '',              // ACL user (Redis 6+), optional
+    // 'REDIS_PASS'   => 'change-me',
+    // 'REDIS_DB'     => '0',
+    // 'REDIS_TLS'    => '1',
+    // 'REDIS_SSL_CA' => '/path/to/ca.pem',
+    // 'CACHE_TTL'    => '15',            // a bit below your Prometheus scrape_interval
+    // 'CACHE_SECRET' => 'long-random',   // HMAC-signs entries; same value on every web node
+
+    'CHECK_SMTP' => '1',
+    'SMTP_HOST'  => 'mail.example.com',
+    'SMTP_PORT'  => '25',
+    'SMTP_TLS'   => '0',
+
+    'CHECK_IMAP' => '0',
+    'IMAP_HOST'  => 'mail.example.com',
+    'IMAP_PORT'  => '993',
+    'IMAP_TLS'   => '1',
+
+    'CHECK_POP3' => '0',
+    'POP3_HOST'  => 'mail.example.com',
+    'POP3_PORT'  => '995',
+    'POP3_TLS'   => '1',
+];

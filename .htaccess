@@ -1,0 +1,9 @@
+# Defence in depth for Apache: never serve the config, its example, or repo docs, even as
+# text. Guarded so Apache 2.2 (no mod_authz_core) doesn't 500 the whole directory.
+# The exporter.ini prefix also covers backups and editor copies (.bak, ~, .swp, .orig).
+# Best practice is still to deploy only metrics.php + exporter.ini.php, not the whole repo.
+<IfModule mod_authz_core.c>
+    <FilesMatch "^(\.?exporter\.ini.*|\.gitignore|.*\.md)$">
+        Require all denied
+    </FilesMatch>
+</IfModule>

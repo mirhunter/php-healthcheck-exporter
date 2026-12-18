@@ -1,0 +1,3 @@
+# Real config contains credentials (MYSQL_PASS etc.) - never commit it.
+# Only exporter.ini.php.example is tracked.
+exporter.ini.php
