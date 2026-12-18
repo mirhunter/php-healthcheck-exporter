@@ -329,8 +329,55 @@ function serve(string $kind, array $a): void
         }
         file_put_contents($conns, "c\n", FILE_APPEND);
         stream_set_timeout($c, 5);
-        serve_mail($c, $kind, $mode, (string)($extra[0] ?? ''));
+        if ($kind === 'http') {
+            serve_http($c, $mode, $extra, "$dir/$kind-$port.req");
+        } else {
+            serve_mail($c, $kind, $mode, (string)($extra[0] ?? ''));
+        }
         @fclose($c);
+    }
+}
+
+/** Fake web server. Records each request head to $reqfile; hostile behaviour chosen by $mode. */
+function serve_http($c, string $mode, array $extra, string $reqfile): void
+{
+    $head = '';
+    while (strlen($head) < 16384 && strpos($head, "\r\n\r\n") === false) {
+        $l = fgets($c, 4096);
+        if ($l === false) {
+            break;
+        }
+        $head .= $l;
+    }
+    file_put_contents($reqfile, $head, FILE_APPEND);
+    $hdr = "Content-Type: text/plain\r\nConnection: close\r\n\r\n";
+    if ($mode === 'silent') {
+        sleep(6);
+    } elseif ($mode === 'garbage') {
+        fwrite($c, "this is not http\r\n");
+    } elseif ($mode === 'status503') {
+        fwrite($c, "HTTP/1.1 503 Service Unavailable\r\n{$hdr}down for maintenance");
+    } elseif ($mode === 'redirect') {                 // $extra[0] = where it points (must never be fetched)
+        fwrite($c, "HTTP/1.1 301 Moved Permanently\r\nLocation: {$extra[0]}\r\n{$hdr}moved");
+    } elseif ($mode === 'bigbody') {                  // marker only AFTER the 64 KB cap
+        fwrite($c, "HTTP/1.0 200 OK\r\n{$hdr}" . str_repeat('a', 70000) . 'NEEDLE-LATE');
+    } elseif ($mode === 'drip') {                     // endless body
+        fwrite($c, "HTTP/1.0 200 OK\r\n{$hdr}");
+        for ($i = 0; $i < 600; $i++) {
+            if (@fwrite($c, 'x') === false) {
+                break;
+            }
+            usleep(100000);
+        }
+    } elseif ($mode === 'headerflood') {              // endless response headers
+        fwrite($c, "HTTP/1.0 200 OK\r\n");
+        for ($i = 0; $i < 5000; $i++) {
+            if (@fwrite($c, "X-Spam-$i: y\r\n") === false) {
+                break;
+            }
+        }
+    } else {                                          // ok / tls
+        fwrite($c, "HTTP/1.0 200 OK\r\n{$hdr}all systems NEEDLE-OK go");
     }
 }
 
@@ -1174,6 +1221,138 @@ function t_starttls(): void
     fclose($rc);
 }
 
+function t_http(): void
+{
+    $base = ['ALLOW_IPS' => '127.0.0.1', 'CHECK_TIMEOUT' => '2', 'CHECK_HTTP' => '1', 'CACHE_TTL' => '0'];
+    $up = function (array $r): ?float {
+        return metric($r['body'], 'healthcheck_up{check="http"}');
+    };
+    $reqs = function (array $f): string {
+        return (string)@file_get_contents(dirname($f['conns']) . '/http-' . $f['port'] . '.req');
+    };
+    $url = function (array $f, string $path = '/health', string $scheme = 'http'): string {
+        return "$scheme://127.0.0.1:{$f['port']}$path";
+    };
+
+    // --- request shape and basic outcomes ---
+    $f = start_fake('http');
+    $r = probe($base + ['HTTP_URL' => $url($f, '/health?probe=1&x=%20y')]);
+    $req = $reqs($f);
+    check('http: a 200 is up, with a duration series', $up($r) === 1.0 && metric($r['body'], 'healthcheck_duration_seconds{check="http"}') !== null, substr($r['log'], 0, 200));
+    check('http: sends GET <path?query> HTTP/1.0 and a correct Host header',
+        strpos($req, "GET /health?probe=1&x=%20y HTTP/1.0\r\n") === 0 && strpos($req, "Host: 127.0.0.1:{$f['port']}\r\n") !== false, str_replace("\r\n", '|', $req));
+    check('http: asks for no compression and closes the connection',
+        strpos($req, "Accept-Encoding: identity\r\n") !== false && strpos($req, "Connection: close\r\n") !== false);
+    check('http: no cert series for plain http', strpos($r['body'], 'healthcheck_tls_cert_expiry_seconds') === false);
+    $r = probe($base + ['HTTP_URL' => $url($f, '/h'), 'HTTP_METHOD' => 'HEAD']);
+    check('http: HTTP_METHOD=HEAD is sent', strpos($reqs($f), "HEAD /h HTTP/1.0") !== false && $up($r) === 1.0);
+
+    $f503 = start_fake('http', 'status503');
+    $r = probe($base + ['HTTP_URL' => $url($f503, '/secret-path?token=SECRETTOKEN')]);
+    check('http: a 503 is down and the reason is logged', $up($r) === 0.0 && strpos($r['log'], 'unexpected status 503') !== false);
+    check('http: neither the URL path/token nor the page text reach the response or the log',
+        strpos($r['body'] . $r['log'], 'SECRETTOKEN') === false && strpos($r['body'] . $r['log'], 'secret-path') === false && strpos($r['body'] . $r['log'], 'maintenance') === false);
+    foreach ([['503', 1.0], ['500-599', 1.0], ['200,204', 0.0], ['200-299,503', 1.0]] as [$spec, $want]) {
+        $r = probe($base + ['HTTP_URL' => $url($f503), 'HTTP_EXPECT_STATUS' => $spec]);
+        check("http: HTTP_EXPECT_STATUS=$spec against a 503 is " . ($want ? 'up' : 'down'), $up($r) === $want);
+    }
+    foreach (['abc', '2000', '200-', '200;404'] as $bad) {
+        $n = conns($f503);
+        $r = probe($base + ['HTTP_URL' => $url($f503), 'HTTP_EXPECT_STATUS' => $bad]);
+        check("http: invalid HTTP_EXPECT_STATUS '$bad' is down, logged, and no request is made",
+            $up($r) === 0.0 && strpos($r['log'], 'HTTP_EXPECT_STATUS') !== false && conns($f503) === $n);
+    }
+
+    // --- redirects are never followed ---
+    $evil = start_fake('http');
+    $fr = start_fake('http', 'redirect', ["http://127.0.0.1:{$evil['port']}/pwned"]);
+    $r = probe($base + ['HTTP_URL' => $url($fr)]);
+    check('http: a 301 is down by default and the Location target is never contacted', $up($r) === 0.0 && conns($evil) === 0);
+    $r = probe($base + ['HTTP_URL' => $url($fr), 'HTTP_EXPECT_STATUS' => '301']);
+    check('http: HTTP_EXPECT_STATUS=301 accepts it, and still never follows it', $up($r) === 1.0 && conns($evil) === 0);
+
+    // --- body check ---
+    $r = probe($base + ['HTTP_URL' => $url($f), 'HTTP_EXPECT_BODY' => 'NEEDLE-OK']);
+    check('http: HTTP_EXPECT_BODY present in the body is up', $up($r) === 1.0, substr($r['log'], 0, 200));
+    $r = probe($base + ['HTTP_URL' => $url($f), 'HTTP_EXPECT_BODY' => 'not-in-the-page']);
+    check('http: HTTP_EXPECT_BODY missing is down', $up($r) === 0.0 && strpos($r['log'], 'expected text') !== false);
+    $r = probe($base + ['HTTP_URL' => $url($f), 'HTTP_EXPECT_BODY' => 'x', 'HTTP_METHOD' => 'HEAD']);
+    check('http: HTTP_EXPECT_BODY with HEAD is a config error (down)', $up($r) === 0.0 && strpos($r['log'], 'HTTP_EXPECT_BODY') !== false);
+    $big = start_fake('http', 'bigbody');
+    $r = probe($base + ['HTTP_URL' => $url($big), 'HTTP_EXPECT_BODY' => 'NEEDLE-LATE']);
+    check('http: only the first 64 KB of the body is searched', $up($r) === 0.0);
+    $r = probe($base + ['HTTP_URL' => $url($big)]);
+    check('http: without HTTP_EXPECT_BODY the body is not read at all', $up($r) === 1.0);
+
+    // --- hostile / broken servers stay bounded ---
+    $drip = start_fake('http', 'drip');
+    $t0 = microtime(true);
+    $r = probe($base + ['HTTP_URL' => $url($drip), 'HTTP_EXPECT_BODY' => 'never-appears']);
+    check('http: an endless body is cut off by CHECK_TIMEOUT', $up($r) === 0.0 && microtime(true) - $t0 < 7.0, sprintf('%.1fs', microtime(true) - $t0));
+    $t0 = microtime(true);
+    $r = probe($base + ['HTTP_URL' => $url($drip)]);
+    check('http: without HTTP_EXPECT_BODY an endless body costs nothing', $up($r) === 1.0 && microtime(true) - $t0 < 3.0);
+    $flood = start_fake('http', 'headerflood');
+    $t0 = microtime(true);
+    $r = probe($base + ['HTTP_URL' => $url($flood), 'HTTP_EXPECT_BODY' => 'x']);
+    check('http: an endless header flood is cut off (header cap)', $up($r) === 0.0 && strpos($r['log'], 'too many response headers') !== false && microtime(true) - $t0 < 7.0);
+    $silent = start_fake('http', 'silent');
+    $t0 = microtime(true);
+    $r = probe($base + ['HTTP_URL' => $url($silent)]);
+    check('http: a server that never answers times out near CHECK_TIMEOUT', $up($r) === 0.0 && microtime(true) - $t0 < 6.0);
+    $garbage = start_fake('http', 'garbage');
+    $r = probe($base + ['HTTP_URL' => $url($garbage)]);
+    check('http: a non-HTTP reply is down', $up($r) === 0.0 && strpos($r['log'], 'not an HTTP response') !== false);
+    $r = probe($base + ['HTTP_URL' => 'http://127.0.0.1:' . free_port() . '/']);
+    check('http: nothing listening is down, others unaffected', $up($r) === 0.0 && $r['code'] === 200);
+
+    // --- the URL is validated; nothing invalid ever reaches the network ---
+    $n = conns($f);
+    $badurls = [
+        'unset' => '', 'ftp scheme' => 'ftp://127.0.0.1:' . $f['port'] . '/', 'file scheme' => 'file:///etc/passwd',
+        'no scheme' => '127.0.0.1:' . $f['port'] . '/', 'credentials' => 'http://user:pw@127.0.0.1:' . $f['port'] . '/',
+        'space in path' => $url($f, '/a b'), 'CRLF in path' => $url($f, "/a\r\nX-Evil: 1"), 'LF in path' => $url($f, "/a\nX-Evil: 1"),
+        'non-ASCII' => $url($f, "/caf\xc3\xa9"), 'CRLF in host' => "http://127.0.0.1\r\nX-Evil: 1:{$f['port']}/",
+        'bad port' => 'http://127.0.0.1:99999/', 'bad host chars' => "http://ex_ample;.com/",
+    ];
+    $leaks = [];
+    foreach ($badurls as $name => $u) {
+        $r = probe($base + ['HTTP_URL' => $u]);
+        if ($up($r) !== 0.0) {
+            $leaks[] = $name;
+        }
+    }
+    check('http: ' . count($badurls) . ' invalid or dangerous URLs are each down', !$leaks, 'accepted: ' . implode(', ', $leaks));
+    check('http: ...and none of them sent a request', conns($f) === $n + 0 && strpos($reqs($f), 'X-Evil') === false);
+
+    // --- https ---
+    if (!extension_loaded('openssl')) {
+        skip('https checks', 'openssl not loaded');
+        return;
+    }
+    $pki = make_pki($GLOBALS['T']['tmp'] . '/pki-http');
+    $trust = ['php_args' => ['-d', 'openssl.cafile=' . $pki['ca']]];
+    $day = 86400;
+    $ok = start_fake('http', 'tls', [$pki['ok10']]);
+    $r = probe($base + ['HTTP_URL' => $url($ok, '/', 'https')], [], '/metrics.php', $trust);
+    $e = metric($r['body'], 'healthcheck_tls_cert_expiry_seconds{check="http"}');
+    check('https: a certificate from a trusted CA is up, with the expiry reported (~10 days)',
+        $up($r) === 1.0 && $e !== null && $e > 9.9 * $day && $e <= 10 * $day, substr($r['log'], 0, 300));
+    $r = probe($base + ['HTTP_URL' => $url($ok, '/', 'https')]);
+    check('https: an untrusted CA is down (verification is on)', $up($r) === 0.0);
+    $r = probe($base + ['HTTP_URL' => $url($ok, '/', 'https'), 'HTTP_SSL_VERIFY' => '0']);
+    check('https: HTTP_SSL_VERIFY=0 encrypts without verifying (up)', $up($r) === 1.0);
+    $r = probe($base + ['HTTP_URL' => $url($ok, '/', 'https'), 'HTTP_SSL_CA' => $pki['ca']]);
+    check('https: HTTP_SSL_CA trusts a private CA', $up($r) === 1.0, substr($r['log'], 0, 300));
+    $r = probe($base + ['HTTP_URL' => $url($ok, '/', 'https'), 'HTTP_SSL_CA' => '/nonexistent/ca.pem']);
+    check('https: a missing HTTP_SSL_CA file is down with a clear reason', $up($r) === 0.0 && strpos($r['log'], 'HTTP_SSL_CA') !== false);
+    $wrong = start_fake('http', 'tls', [$pki['wrongname']]);
+    $r = probe($base + ['HTTP_URL' => $url($wrong, '/', 'https'), 'HTTP_SSL_CA' => $pki['ca']]);
+    check('https: a certificate for another host name is down', $up($r) === 0.0);
+    $r = probe($base + ['HTTP_URL' => $url($f, '/', 'https'), 'HTTP_SSL_CA' => $pki['ca']]);
+    check('https: pointing https:// at a plain-http server is down', $up($r) === 0.0);
+}
+
 function t_redis_check(): void
 {
     $redis = start_fake('redis', 'secret', ['hcuser:aclpass']);
@@ -1470,7 +1649,7 @@ $sections = [
     'headers' => 't_headers', 'output' => 't_output', 'mail checks' => 't_mail_checks',
     'hostile backends' => 't_hostile_backends', 'config' => 't_config', 'redis check' => 't_redis_check',
     'cache' => 't_cache', 'cache untrusted' => 't_cache_untrusted', 'cache access' => 't_cache_access',
-    'single flight' => 't_single_flight', 'mysql' => 't_mysql', 'postgres' => 't_postgres', 'hardening' => 't_hardening', 'starttls' => 't_starttls',
+    'single flight' => 't_single_flight', 'mysql' => 't_mysql', 'postgres' => 't_postgres', 'hardening' => 't_hardening', 'starttls' => 't_starttls', 'http' => 't_http',
 ];
 
 $filter = null;

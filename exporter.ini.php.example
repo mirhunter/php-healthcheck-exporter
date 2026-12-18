@@ -40,6 +40,16 @@ return [
     // 'POSTGRES_SSL_CA'  => '/path/to/ca.pem',   // omit to use the system trust store (libpq 16+)
     // 'POSTGRES_SSL_VERIFY' => '1',              // 0 = encrypt only, no verification (weaker)
 
+    // HTTP(S): request one URL (config only; never built from the request). No redirects are
+    // followed, so list a 3xx in HTTP_EXPECT_STATUS if that is what the URL should return.
+    // 'CHECK_HTTP'          => '1',
+    // 'HTTP_URL'            => 'https://example.com/health',
+    // 'HTTP_METHOD'         => 'GET',            // or HEAD
+    // 'HTTP_EXPECT_STATUS'  => '200-299',        // e.g. '200,204,301-302'
+    // 'HTTP_EXPECT_BODY'    => 'ok',             // text in the first 64 KB (GET only)
+    // 'HTTP_SSL_CA'         => '/path/to/ca.pem',
+    // 'HTTP_SSL_VERIFY'     => '1',              // 0 = encrypt only (weaker)
+
     // Redis: monitor it, and/or use it as a result cache so extra scrapers can't hammer the
     // real services. Setting REDIS_HOST turns the cache on (CACHE_TTL=0 turns it off).
     // Use a dedicated Redis/DB with a password; TLS + CACHE_SECRET if it is not local/trusted.

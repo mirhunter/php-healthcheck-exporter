@@ -39,6 +39,9 @@ declare(strict_types=1);
  *   CHECK_SMTP=1|0    SMTP_HOST SMTP_PORT(25)     SMTP_TLS=1 implicit TLS (465) | SMTP_STARTTLS=1 (587)
  *                     STARTTLS verifies the certificate, never falls back to plaintext, and is
  *                     mutually exclusive with *_TLS. TLS checks also export the cert expiry.
+ *   CHECK_HTTP=1|0    HTTP_URL (http/https only, no credentials, no redirects followed)
+ *                     HTTP_METHOD(GET|HEAD) HTTP_EXPECT_STATUS(200-299) HTTP_EXPECT_BODY(text in
+ *                     the first 64 KB) HTTP_SSL_CA HTTP_SSL_VERIFY=0 (https only)
  *   SMTP_EHLO         name announced in EHLO (default: this host's name)
  *   CHECK_TIMEOUT=5   per-check timeout in seconds (1-60)
  *
@@ -546,6 +549,143 @@ function check_smtp(int $timeout): ?int
     return $na;
 }
 
+/* ---- HTTP(S) check: a small HTTP/1.0 client (no curl, no redirects, bounded) ---- */
+
+/**
+ * Validate HTTP_URL (config only, never from the request). Only http/https, no credentials,
+ * and nothing that could break out of the request line or the Host header. Returns
+ * [https(bool), host, port, request-target, Host header value].
+ */
+function http_parse_url(string $url): array
+{
+    if ($url === '') {
+        throw new RuntimeException('HTTP_URL is not set');
+    }
+    if (!preg_match('/^[\x21-\x7E]+$/', $url)) {
+        throw new RuntimeException('HTTP_URL contains spaces, control or non-ASCII characters');
+    }
+    $u = parse_url($url);
+    if (!is_array($u) || !isset($u['scheme'], $u['host'])) {
+        throw new RuntimeException('HTTP_URL is not a valid URL');
+    }
+    $scheme = strtolower($u['scheme']);
+    if ($scheme !== 'http' && $scheme !== 'https') {
+        throw new RuntimeException('HTTP_URL must start with http:// or https://');
+    }
+    if (isset($u['user']) || isset($u['pass'])) {
+        throw new RuntimeException('HTTP_URL must not contain credentials');
+    }
+    $host = trim($u['host'], '[]');
+    $isV6 = strpos($host, ':') !== false;
+    $okName = preg_match('/^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$/', $host) === 1;
+    if (!$okName && @inet_pton($host) === false) {
+        throw new RuntimeException('HTTP_URL has an invalid host');
+    }
+    if ($isV6 && @inet_pton($host) === false) {
+        throw new RuntimeException('HTTP_URL has an invalid IPv6 address');
+    }
+    $https = $scheme === 'https';
+    $port = $u['port'] ?? ($https ? 443 : 80);
+    if (!is_int($port) || $port < 1 || $port > 65535) {
+        throw new RuntimeException('HTTP_URL has an invalid port');
+    }
+    $target = (($u['path'] ?? '') !== '' ? $u['path'] : '/') . (isset($u['query']) ? '?' . $u['query'] : '');
+    $hostHeader = ($isV6 ? "[$host]" : $host) . ($port === ($https ? 443 : 80) ? '' : ":$port");
+    return [$https, $host, $port, $target, $hostHeader];
+}
+
+/** Is $code allowed by a spec like "200-299" or "200,204,301-302"? A bad spec is an error. */
+function http_status_ok(int $code, string $spec): bool
+{
+    $ok = false;
+    $tokens = preg_split('/[\s,]+/', $spec, -1, PREG_SPLIT_NO_EMPTY);
+    if (!$tokens) {
+        throw new RuntimeException('HTTP_EXPECT_STATUS is empty');
+    }
+    foreach ($tokens as $t) {
+        if (!preg_match('/^(\d{3})(?:-(\d{3}))?$/', $t, $m)) {
+            throw new RuntimeException('HTTP_EXPECT_STATUS is invalid (use e.g. 200-299,301)');
+        }
+        if ($code >= (int)$m[1] && $code <= (int)($m[2] ?? $m[1])) {
+            $ok = true;
+        }
+    }
+    return $ok;
+}
+
+function check_http(int $timeout): ?int
+{
+    [$https, $host, $port, $target, $hostHeader] = http_parse_url(env_str('HTTP_URL'));
+    $method = strtoupper(env_str('HTTP_METHOD', 'GET'));
+    if ($method !== 'GET' && $method !== 'HEAD') {
+        throw new RuntimeException('HTTP_METHOD must be GET or HEAD');
+    }
+    $spec = env_str('HTTP_EXPECT_STATUS', '200-299');
+    http_status_ok(0, $spec); // validate the spec before any connection is made
+    $needle = env_str('HTTP_EXPECT_BODY');
+    if ($needle !== '' && ($method === 'HEAD' || strlen($needle) > 1024)) {
+        throw new RuntimeException('HTTP_EXPECT_BODY needs GET and at most 1024 bytes');
+    }
+    $ssl = [];
+    if ($https) {
+        $verify = !in_array(strtolower(env_str('HTTP_SSL_VERIFY', '1')), ['0', 'false', 'no', 'off'], true);
+        $ssl = ['verify_peer' => $verify, 'verify_peer_name' => $verify, 'peer_name' => $host, 'SNI_enabled' => true];
+        $ca = env_str('HTTP_SSL_CA');
+        if ($ca !== '') {
+            if (!is_file($ca)) {
+                throw new RuntimeException('HTTP_SSL_CA is not a readable file');
+            }
+            $ssl['cafile'] = $ca;
+        }
+    }
+    $fp = open_socket(strpos($host, ':') !== false ? "[$host]" : $host, $port, $https, $timeout, $ssl);
+    fwrite($fp, "$method $target HTTP/1.0\r\nHost: $hostHeader\r\nUser-Agent: healthcheck-exporter\r\n"
+        . "Accept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
+    if (microtime(true) > check_deadline()) {
+        throw new RuntimeException('check deadline exceeded');
+    }
+    $line = fgets($fp, 1024);
+    if ($line === false || !preg_match('#^HTTP/1\.[01] (\d{3})(?: |\r?\n?$)#', $line, $m)) {
+        throw new RuntimeException('not an HTTP response');
+    }
+    $code = (int)$m[1];
+    if (!http_status_ok($code, $spec)) {
+        throw new RuntimeException("unexpected status $code");
+    }
+    if ($needle !== '') {
+        // Headers (bounded), then at most 64 KB of body, all under the same deadline.
+        for ($i = 0;; $i++) {
+            if ($i >= 100 || microtime(true) > check_deadline()) {
+                throw new RuntimeException($i >= 100 ? 'too many response headers' : 'check deadline exceeded');
+            }
+            $h = fgets($fp, 8192);
+            if ($h === false) {
+                throw new RuntimeException('connection closed or timed out');
+            }
+            if (rtrim($h, "\r\n") === '') {
+                break;
+            }
+        }
+        $body = '';
+        while (strlen($body) < 65536 && !feof($fp)) {
+            if (microtime(true) > check_deadline()) {
+                throw new RuntimeException('check deadline exceeded');
+            }
+            $chunk = fread($fp, 8192);
+            if ($chunk === false || ($chunk === '' && !feof($fp))) {
+                throw new RuntimeException('connection closed or timed out');
+            }
+            $body .= $chunk;
+        }
+        if (strpos(substr($body, 0, 65536), $needle) === false) {
+            throw new RuntimeException('expected text not found in the first 64 KB');
+        }
+    }
+    $na = $https ? peer_cert_not_after($fp) : null;
+    fclose($fp);
+    return $na;
+}
+
 /* ---- Minimal Redis client (RESP over a socket; no phpredis needed) ---- */
 
 /** Every argument is sent as a length-prefixed bulk string, so values can't inject commands. */
@@ -701,6 +841,7 @@ function cache_key(array $names): string
     $settings = [
         'mysql' => ['MYSQL_HOST', 'MYSQL_PORT', 'MYSQL_USER', 'MYSQL_DB', 'MYSQL_TLS', 'MYSQL_SSL_CA', 'MYSQL_SSL_VERIFY'],
         'postgres' => ['POSTGRES_HOST', 'POSTGRES_PORT', 'POSTGRES_USER', 'POSTGRES_DB', 'POSTGRES_TLS', 'POSTGRES_SSL_CA', 'POSTGRES_SSL_VERIFY'],
+        'http'  => ['HTTP_URL', 'HTTP_METHOD', 'HTTP_EXPECT_STATUS', 'HTTP_EXPECT_BODY', 'HTTP_SSL_CA', 'HTTP_SSL_VERIFY'],
         'redis' => ['REDIS_HOST', 'REDIS_PORT', 'REDIS_USER', 'REDIS_DB', 'REDIS_TLS', 'REDIS_SSL_CA'],
         'pop3'  => ['POP3_HOST', 'POP3_PORT', 'POP3_TLS', 'POP3_STARTTLS'],
         'imap'  => ['IMAP_HOST', 'IMAP_PORT', 'IMAP_TLS', 'IMAP_STARTTLS'],
@@ -1083,6 +1224,7 @@ $checks = [
     'imap'  => 'check_imap',
     'smtp'  => 'check_smtp',
     'redis' => 'check_redis',
+    'http'  => 'check_http',
 ];
 
 // name => [up(0|1), seconds]; $cache is null when caching is off; $certs is name => notAfter.

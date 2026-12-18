@@ -9,7 +9,7 @@ A dependency-free, Prometheus-style health check exporter in PHP: one code file
 (`metrics.php`) plus one config file (`exporter.ini.php`, in practice required because with no
 `ALLOW_IPS` every web request is a 403). It is dropped into an existing website's webroot and
 scraped over HTTP(S). It reports the PHP version plus optional MySQL / PostgreSQL / Redis /
-POP3 / IMAP / SMTP checks with per-check up/down and timing, behind an IP allow list. `?format=json` returns the same data as literal `true`/`false`.
+POP3 / IMAP / SMTP / HTTP(S) checks with per-check up/down and timing, behind an IP allow list. `?format=json` returns the same data as literal `true`/`false`.
 
 ## Layout
 
@@ -65,6 +65,13 @@ POP3 / IMAP / SMTP checks with per-check up/down and timing, behind an IP allow 
   `sslmode=verify-full` with `sslrootcert` (a CA file, else `system`); `POSTGRES_SSL_VERIFY=0`
   is `require`. Keep the post-connect `pg_stat_ssl` check so a socket/plaintext session can't
   pass as TLS, and keep the query async + deadline-bound (libpq has no query timeout).
+- **The HTTP check is our own bounded HTTP/1.0 client, and its URL is config only.** Never build
+  it from request data. Keep: http/https only, no credentials, ASCII-printable with no spaces
+  (blocks request-line and Host-header injection), **no redirect following** (a 3xx is judged
+  like any status), headers capped at 100 lines and body at 64 KB, everything under the check
+  deadline, and body/headers read only when `HTTP_EXPECT_BODY` is set. Never log or echo the URL,
+  path, query or anything the server sent (only the numeric status). TLS verifies chain and host
+  name unless `HTTP_SSL_VERIFY` is off.
 - **Redis uses our own RESP client (no phpredis).** Keep it minimal: PING/AUTH/SELECT/
   GETRANGE/SET/DEL only, which is exactly what the README's least-privilege ACL grants (no
   EVAL, ACLs often disable it; adding a command means updating that ACL), every argument a length-prefixed
@@ -103,7 +110,7 @@ alerts depend on them:
  healthcheck_cache_age_seconds         gauge, age of the served results (0 when live)
 ```
 
-`check` is one of `mysql`, `postgres`, `pop3`, `imap`, `smtp`, `redis`. The JSON `cache` block mirrors the
+`check` is one of `mysql`, `postgres`, `pop3`, `imap`, `smtp`, `redis`, `http`. The JSON `cache` block mirrors the
 cache gauges. JSON view (`?format=json`) mirrors it:
 `php_version`, top-level `healthy`, `services.<name>.healthy` (boolean),
 `services.<name>.duration_seconds`, optional `services.<name>.tls_cert_expires_in_seconds`,

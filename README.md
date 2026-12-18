@@ -3,8 +3,8 @@
 A small Prometheus-style exporter written in PHP: one script (`metrics.php`) plus one config
 file (`exporter.ini.php`). Drop the two into an existing website and Prometheus can scrape it
 over normal HTTP(S) on port 80/443. It reports the PHP version plus optional, individually
-toggled connectivity checks for MySQL, PostgreSQL, Redis, POP3, IMAP and SMTP, along with how
-long each check took.
+toggled connectivity checks for MySQL, PostgreSQL, Redis, POP3, IMAP, SMTP and an HTTP(S) URL,
+along with how long each check took.
 
 - Two files to deploy: the script and its config. In practice the config is required: with no
   `ALLOW_IPS` every web request gets a `403`, so at minimum it sets that and the checks you
@@ -138,6 +138,14 @@ error, or does not return an array is logged to the PHP error log and treated as
  POP3_PORT        110
  POP3_TLS         off          1 = implicit TLS (port 995)
  POP3_STARTTLS    off          1 = upgrade a plain port (110) with STLS; not with POP3_TLS.
+
+ CHECK_HTTP       off          Request one URL and judge the status (and optionally the body).
+ HTTP_URL         (required)   http:// or https:// only. No credentials, no redirects followed.
+ HTTP_METHOD      GET          GET or HEAD.
+ HTTP_EXPECT_STATUS 200-299    Accepted status codes: numbers and ranges, e.g. 200,301-302.
+ HTTP_EXPECT_BODY (none)       Text that must appear in the first 64 KB of the body (GET only).
+ HTTP_SSL_CA      (system)     CA bundle file for an https URL (private CA).
+ HTTP_SSL_VERIFY  1            0/false/no/off = encrypt only, don't verify (https only).
 ```
 
 Each check is off unless its `CHECK_*` toggle is truthy.
@@ -167,12 +175,14 @@ healthcheck_scrape_duration_seconds 0.062682
 
 `healthcheck_up` and `healthcheck_duration_seconds` only appear for enabled checks.
 `healthcheck_tls_cert_expiry_seconds` appears for the mail checks (`*_TLS` or `*_STARTTLS`),
-Redis (`REDIS_TLS`) and MySQL (`MYSQL_TLS`, from the server's `Ssl_server_not_after`) when they
-pass. PostgreSQL is not covered: libpq does not expose the server certificate. In the JSON view
-it is `services.<name>.tls_cert_expires_in_seconds`. A cached response reports the remaining
-time correctly, because the cache stores the absolute expiry time. Expired or untrusted
-certificates fail the check outright (verification is on), so this metric is the early warning.
-`check` is one of `mysql`, `postgres`, `pop3`, `imap`, `smtp`, `redis`. When the result cache is
+HTTP (`https://` URLs), Redis (`REDIS_TLS`) and MySQL (`MYSQL_TLS`, from the server's
+`Ssl_server_not_after`) when they pass. PostgreSQL is not covered: libpq does not expose the
+server certificate. In the JSON view it is `services.<name>.tls_cert_expires_in_seconds`. A
+cached response reports the remaining time correctly, because the cache stores the absolute
+expiry time. Expired or untrusted certificates fail the check outright (verification is on),
+so this metric is the early warning.
+`check` is one of `mysql`, `postgres`, `pop3`, `imap`, `smtp`, `redis`, `http`. When the
+result cache is
 configured, three more gauges are added: `healthcheck_cache_available` (1 if Redis was
 reachable for the cache), `healthcheck_cache_hit` (1 if this response came from the cache)
 and `healthcheck_cache_age_seconds` (age of the results; 0 when they ran live). Failure
@@ -284,6 +294,24 @@ curl -s 'https://www.example.com/metrics.php?format=json' | jq -e .healthy   # e
 - **Redis**: connects (TLS with verification if `REDIS_TLS=1`), authenticates, selects
   `REDIS_DB` if set, and expects `PONG` to `PING`. It uses its own small client, so no PHP
   Redis extension is needed.
+- **HTTP(S)**: sends one request to `HTTP_URL` and passes if the status line is in
+  `HTTP_EXPECT_STATUS` (default `200-299`) and, if `HTTP_EXPECT_BODY` is set, that text is in
+  the first 64 KB of the body. It is a small built-in HTTP/1.0 client (no curl, no
+  extension): it asks for no compression, closes the connection afterwards, and **never follows
+  redirects** (a `301` is a failure unless you list it in `HTTP_EXPECT_STATUS`), so a redirect
+  can never steer the exporter at another host. For `https://` the certificate chain and host
+  name are verified (`HTTP_SSL_CA` for a private CA; `HTTP_SSL_VERIFY=0` to only encrypt) and
+  the certificate expiry is reported. The status line is read under `CHECK_TIMEOUT`; headers
+  and body are read (bounded: 100 header lines, 64 KB) only when `HTTP_EXPECT_BODY` is set.
+  Nothing the server says is ever put in the response. Only the status code is logged.
+  - **The URL is trusted config, never request input.** It may point at any host the exporter
+    can reach (including internal ones), so keep the config file private. It is validated: only
+    `http`/`https`, no `user:pass@`, no spaces, control or non-ASCII characters, a sane host and
+    port; anything else fails the check before any connection is made.
+  - **No authentication.** Secrets in a query string (`?token=...`) work but are your risk to
+    manage; the URL, path and query are never logged or echoed. Prefer an unauthenticated
+    health endpoint.
+  - **One URL per exporter.** To watch several, deploy the exporter once per site.
 - **POP3**: connects and expects a `+OK` greeting, then sends `QUIT`.
 - **IMAP**: connects and expects a `* OK` greeting, then sends `LOGOUT`.
 - **SMTP**: expects a `220` greeting, sends `EHLO`, expects a `250` reply, then `QUIT`.
@@ -542,6 +570,8 @@ removed afterwards, and it ignores any exporter config on the machine
  cache untrusted     malformed entries, forgery with/without CACHE_SECRET, replay
  cache access        denied requests never touch Redis; per-endpoint keys
  single flight       simultaneous requests on an empty cache share one run
+ http                request shape, status specs, no redirects, body cap, URL validation,
+                     hostile servers (endless body/headers, silent, garbage), https + CA
  starttls            STARTTLS/STLS with a throwaway CA (verification, refusal, injection,
                      stalled handshake, no plaintext fallback), cert-expiry metric, cache
                      round trip and CACHE_SECRET coverage of the expiry
