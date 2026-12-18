@@ -3,8 +3,8 @@
 A small Prometheus-style exporter written in PHP: one script (`metrics.php`) plus one config
 file (`exporter.ini.php`). Drop the two into an existing website and Prometheus can scrape it
 over normal HTTP(S) on port 80/443. It reports the PHP version plus optional, individually
-toggled connectivity checks for MySQL, Redis, POP3, IMAP and SMTP, along with how long each
-check took.
+toggled connectivity checks for MySQL, PostgreSQL, Redis, POP3, IMAP and SMTP, along with how
+long each check took.
 
 - Two files to deploy: the script and its config. In practice the config is required: with no
   `ALLOW_IPS` every web request gets a `403`, so at minimum it sets that and the checks you
@@ -13,7 +13,8 @@ check took.
   phpredis needed).
 - Optional Redis result cache: when Redis is configured, results are cached for a few seconds
   so extra scrapers or clients can't hammer the real services (see Result caching).
-- Requires PHP 7.4+ (tested on 8.3). The MySQL check needs the `mysqli` extension.
+- Requires PHP 7.4+ (tested on 8.3). The MySQL check needs the `mysqli`
+  extension and the PostgreSQL check needs the `pgsql` extension; neither is needed otherwise.
 - Output is the Prometheus text exposition format (`text/plain; version=0.0.4`).
 - Access is restricted by an IP allow list. It fails closed: with no allow list,
   web requests get `403`.
@@ -90,6 +91,18 @@ error, or does not return an array is logged to the PHP error log and treated as
  MYSQL_SSL_VERIFY 1            0/false/no/off = encrypt only, don't verify (any CA is then
                                ignored). Any other value keeps verification on.
 
+ CHECK_POSTGRES   off          1/true/yes/on enables the check (needs the pgsql extension).
+ POSTGRES_HOST    127.0.0.1    Not "localhost" with POSTGRES_TLS (that is a unix socket).
+ POSTGRES_PORT    5432
+ POSTGRES_USER
+ POSTGRES_PASS
+ POSTGRES_DB      postgres     Database to connect to (libpq would default to the user name).
+ POSTGRES_TLS     off          1 = require an encrypted connection and verify the server
+                               (certificate chain and host name, like sslmode=verify-full).
+ POSTGRES_SSL_CA  (system)     CA file for the server certificate. Without it libpq 16+ uses
+                               the system trust store; older libpq needs this set.
+ POSTGRES_SSL_VERIFY 1         0/false/no/off = encrypt only, don't verify (sslmode=require).
+
  CHECK_REDIS      off          Check Redis (AUTH, optional SELECT, then PING).
  REDIS_HOST       127.0.0.1    Setting this explicitly ALSO turns on the result cache.
  REDIS_PORT       6379
@@ -146,7 +159,7 @@ healthcheck_scrape_duration_seconds 0.062682
 ```
 
 `healthcheck_up` and `healthcheck_duration_seconds` only appear for enabled checks.
-`check` is one of `mysql`, `pop3`, `imap`, `smtp`, `redis`. When the result cache is
+`check` is one of `mysql`, `postgres`, `pop3`, `imap`, `smtp`, `redis`. When the result cache is
 configured, three more gauges are added: `healthcheck_cache_available` (1 if Redis was
 reachable for the cache), `healthcheck_cache_hit` (1 if this response came from the cache)
 and `healthcheck_cache_age_seconds` (age of the results; 0 when they ran live). Failure
@@ -246,6 +259,15 @@ curl -s 'https://www.example.com/metrics.php?format=json' | jq -e .healthy   # e
   (`Ssl_cipher`), so it never silently downgrades to plaintext. Connect by hostname or IP
   that matches the certificate, not `localhost` (that is a unix socket, which has no TLS and
   fails the check). A self-signed or private-CA server needs `MYSQL_SSL_CA`.
+- **PostgreSQL**: connects with the configured credentials and runs `SELECT 1`, with the
+  query itself bounded by `CHECK_TIMEOUT` (libpq alone has no query timeout). The connect
+  timeout is rounded up to at least 2 seconds by libpq. With `POSTGRES_TLS=1` the connection
+  must be encrypted and verified (`verify-full`), and the check then asks the server
+  (`pg_stat_ssl`) whether the session is really encrypted, so a unix-socket or downgraded
+  connection fails. Credentials are quoted into the libpq connection string, so special
+  characters in the password cannot inject extra settings. The connecting role needs only
+  `LOGIN` and `CONNECT` on the database; no table grants. libpq's own environment variables
+  and `~/.pgpass` of the web user can still supply defaults you leave unset.
 - **Redis**: connects (TLS with verification if `REDIS_TLS=1`), authenticates, selects
   `REDIS_DB` if set, and expects `PONG` to `PING`. It uses its own small client, so no PHP
   Redis extension is needed.
@@ -365,7 +387,7 @@ groups:
   interval or a misbehaving allowed client can hammer them; enable the Redis result cache
   (see Result caching) to bound this.
   (3) The PHP version is exposed in the output by design; the allow list is what protects it.
-  (4) `EHLO` sends this server's hostname to the mail server.
+  (4) `EHLO` sends this server's hostname to the mail server unless `SMTP_EHLO` is set.
 
 ## Deployment environments
 
@@ -455,7 +477,8 @@ CHECK_SMTP=1 ALLOW_IPS=127.0.0.1 php -S 127.0.0.1:9099 metrics.php
                                           healthcheck_cache_age_seconds; lower CACHE_TTL.
  healthcheck_up 0                         See the PHP error log for the reason. A missing
                                           mysqli extension (MySQL check) or ssl transport
-                                          (any *_TLS=1 check) is logged by name; the
+                                          (any *_TLS=1 check) is logged by name, as is a
+                                          missing pgsql extension (PostgreSQL check); the
                                           check reports 0 rather than being skipped.
  Settings from env vars ignored under     The web server does not pass the shell
  PHP-FPM/Apache                           environment; use the config file.
@@ -494,11 +517,16 @@ removed afterwards, and it ignores any exporter config on the machine
  cache untrusted     malformed entries, forgery with/without CACHE_SECRET, replay
  cache access        denied requests never touch Redis; per-endpoint keys
  single flight       simultaneous requests on an empty cache share one run
+ postgres            no-server cases (refused, silent server, missing extension,
+                     plaintext warning); OPTIONAL real-server cases if TEST_POSTGRES_HOST,
+                     TEST_POSTGRES_USER and TEST_POSTGRES_PASS are set (also TEST_POSTGRES_PORT,
+                     _DB, _CA for TLS, _SOCKET_DIR, _QUOTE_USER/_QUOTE_PASS)
  mysql               OPTIONAL: runs only if TEST_MYSQL_HOST, TEST_MYSQL_USER and
                      TEST_MYSQL_PASS are set (optionally TEST_MYSQL_PORT, TEST_MYSQL_DB)
 ```
 
-Not covered: TLS for MySQL, Redis and the mail checks (it needs real certificates), and a real
+Not covered: TLS for MySQL, Redis and the mail checks (it needs real certificates; PostgreSQL TLS
+is covered when TEST_POSTGRES_CA is set), and a real
 Redis, MySQL or mail server (the fakes speak just enough of each protocol). The suite refuses
 to run under a web server, so a copy of the repo in a webroot can't be made to execute it.
 

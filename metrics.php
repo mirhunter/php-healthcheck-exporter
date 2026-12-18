@@ -25,6 +25,9 @@ declare(strict_types=1);
  *                     MYSQL_TLS=1 to require TLS (verified; MYSQL_SSL_CA=ca file,
  *                     MYSQL_SSL_VERIFY=0 to encrypt without verifying; use an IP/hostname,
  *                     not "localhost", which is a unix socket)
+ *   CHECK_POSTGRES=1|0  POSTGRES_HOST POSTGRES_PORT(5432) POSTGRES_USER POSTGRES_PASS POSTGRES_DB
+ *                     POSTGRES_TLS=1 to require TLS (verify-full; POSTGRES_SSL_CA=ca file,
+ *                     POSTGRES_SSL_VERIFY=0 to encrypt without verifying). Needs ext-pgsql.
  *   CHECK_REDIS=1|0   REDIS_HOST REDIS_PORT(6379) REDIS_USER REDIS_PASS REDIS_DB
  *                     REDIS_TLS=1 (verified; REDIS_SSL_CA=ca file)
  *   Result cache: setting REDIS_HOST also caches results in Redis for CACHE_TTL seconds
@@ -264,6 +267,96 @@ function check_mysql(int $timeout): void
     $db->close();
 }
 
+/** Quote one libpq connection-string value: 'a b' with \ and ' escaped. */
+function pg_quote(string $v): string
+{
+    return "'" . str_replace(['\\', "'"], ['\\\\', "\\'"], $v) . "'";
+}
+
+function check_postgres(int $timeout): void
+{
+    if (!function_exists('pg_connect')) {
+        throw new RuntimeException('pgsql extension is not loaded (install php-pgsql)');
+    }
+    $host = env_str('POSTGRES_HOST', '127.0.0.1');
+    $tls = env_bool('POSTGRES_TLS');
+    if (!$tls && env_str('POSTGRES_PASS') !== '' && !is_loopback_host($host)) {
+        warn_once('POSTGRES_PASS is sent without TLS to a non-loopback host (set POSTGRES_TLS=1)');
+    }
+    $params = [
+        'host' => $host,
+        'port' => (string)(int)env_str('POSTGRES_PORT', '5432'),
+        'user' => env_str('POSTGRES_USER'),
+        'password' => env_str('POSTGRES_PASS'),
+        // libpq rounds connect_timeout below 2 s up to 2 s.
+        'connect_timeout' => (string)max(2, $timeout),
+        'application_name' => 'healthcheck',
+    ];
+    // libpq would default the database to the user name, which usually doesn't exist.
+    $params['dbname'] = env_str('POSTGRES_DB', 'postgres');
+    if ($tls) {
+        $ca = env_str('POSTGRES_SSL_CA');
+        if ($ca !== '' && !is_file($ca)) {
+            throw new RuntimeException('POSTGRES_SSL_CA is not a readable file');
+        }
+        $verify = !in_array(strtolower(env_str('POSTGRES_SSL_VERIFY', '1')), ['0', 'false', 'no', 'off'], true);
+        if ($verify) {
+            // verify-full checks the chain AND the host name. Without a CA file, "system" uses the
+            // OS trust store (needs libpq 16+; older libpq fails closed with an error).
+            $params['sslmode'] = 'verify-full';
+            $params['sslrootcert'] = $ca !== '' ? $ca : 'system';
+        } else {
+            $params['sslmode'] = 'require'; // encrypt only, no verification
+        }
+    }
+    $cs = [];
+    foreach ($params as $k => $v) {
+        if ($v !== '') {
+            $cs[] = $k . '=' . pg_quote($v);
+        }
+    }
+    $conn = @pg_connect(implode(' ', $cs), PGSQL_CONNECT_FORCE_NEW);
+    if (!$conn) {
+        // libpq's message (log only, via log_safe) never contains the password.
+        $why = error_get_last()['message'] ?? '';
+        throw new RuntimeException('connect failed' . ($why !== '' ? ': ' . $why : ''));
+    }
+    try {
+        // Bounded by our own deadline: libpq has no query timeout, so poll the socket.
+        check_deadline(microtime(true) + $timeout);
+        $sql = $tls ? 'SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()' : 'SELECT 1';
+        if (!pg_send_query($conn, $sql)) {
+            throw new RuntimeException('query send failed');
+        }
+        $sock = pg_socket($conn);
+        while (pg_connection_busy($conn)) {
+            $left = check_deadline() - microtime(true);
+            if ($left <= 0) {
+                pg_cancel_query($conn);
+                throw new RuntimeException('check deadline exceeded');
+            }
+            $r = [$sock];
+            $w = $e = null;
+            @stream_select($r, $w, $e, 0, (int)min(200000, $left * 1000000));
+        }
+        $res = pg_get_result($conn);
+        if (!$res || pg_result_status($res) !== PGSQL_TUPLES_OK) {
+            throw new RuntimeException('query failed: ' . ($res ? pg_result_error($res) : pg_last_error($conn)));
+        }
+        $val = pg_fetch_result($res, 0, 0);
+        if ($tls) {
+            // Never accept a silent downgrade (or a unix-socket connection, e.g. host "localhost").
+            if ($val !== 't') {
+                throw new RuntimeException('POSTGRES_TLS is set but the connection is not encrypted');
+            }
+        } elseif ($val !== '1') {
+            throw new RuntimeException('unexpected query result');
+        }
+    } finally {
+        @pg_close($conn);
+    }
+}
+
 function check_pop3(int $timeout): void
 {
     $fp = open_socket(
@@ -474,6 +567,7 @@ function cache_key(array $names): string
     }
     $settings = [
         'mysql' => ['MYSQL_HOST', 'MYSQL_PORT', 'MYSQL_USER', 'MYSQL_DB', 'MYSQL_TLS', 'MYSQL_SSL_CA', 'MYSQL_SSL_VERIFY'],
+        'postgres' => ['POSTGRES_HOST', 'POSTGRES_PORT', 'POSTGRES_USER', 'POSTGRES_DB', 'POSTGRES_TLS', 'POSTGRES_SSL_CA', 'POSTGRES_SSL_VERIFY'],
         'redis' => ['REDIS_HOST', 'REDIS_PORT', 'REDIS_USER', 'REDIS_DB', 'REDIS_TLS', 'REDIS_SSL_CA'],
         'pop3'  => ['POP3_HOST', 'POP3_PORT', 'POP3_TLS'],
         'imap'  => ['IMAP_HOST', 'IMAP_PORT', 'IMAP_TLS'],
@@ -818,6 +912,7 @@ $timeout = min(60, max(1, (int)env_str('CHECK_TIMEOUT', '5')));
 
 $checks = [
     'mysql' => 'check_mysql',
+    'postgres' => 'check_postgres',
     'pop3'  => 'check_pop3',
     'imap'  => 'check_imap',
     'smtp'  => 'check_smtp',

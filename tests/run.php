@@ -881,6 +881,88 @@ function t_hardening(): void
     }
 }
 
+function t_postgres(): void
+{
+    $php = escapeshellarg(PHP_BINARY);
+    if (!extension_loaded('pgsql')) {
+        skip('Postgres check', 'pgsql not loaded in this PHP');
+        return;
+    }
+    $base = ['ALLOW_IPS' => '127.0.0.1', 'CHECK_TIMEOUT' => '2', 'CHECK_POSTGRES' => '1', 'CACHE_TTL' => '0'];
+    $up = function (array $r): ?float {
+        return metric($r['body'], 'healthcheck_up{check="postgres"}');
+    };
+
+    // --- no server needed ---
+    $r = probe($base + ['POSTGRES_PORT' => (string)free_port(), 'POSTGRES_PASS' => 'x']);
+    check('postgres: nothing listening is down', $up($r) === 0.0 && $r['code'] === 200);
+    $silent = start_fake('smtp', 'silent');   // accepts the TCP connection, then says nothing
+    $t0 = microtime(true);
+    $r = probe($base + ['POSTGRES_PORT' => (string)$silent['port'], 'POSTGRES_PASS' => 'x']);
+    check('postgres: a server that never answers times out near CHECK_TIMEOUT',
+        $up($r) === 0.0 && microtime(true) - $t0 < 6.0, sprintf('%.1fs', microtime(true) - $t0));
+    $r = probe($base + ['POSTGRES_HOST' => '192.0.2.1', 'POSTGRES_PASS' => 'x']);
+    check('postgres: password without TLS to a remote host logs a warning', strpos($r['log'], 'POSTGRES_PASS is sent without TLS') !== false);
+    $r = probe($base + ['POSTGRES_PORT' => (string)free_port(), 'POSTGRES_PASS' => 'x']);
+    check('postgres: no plaintext warning for loopback', strpos($r['log'], 'without TLS') === false);
+    $r = probe($base + ['POSTGRES_TLS' => '1', 'POSTGRES_SSL_CA' => '/nonexistent/ca.pem', 'POSTGRES_PASS' => 'x']);
+    check('postgres: POSTGRES_TLS with a missing CA file is down with a clear reason',
+        $up($r) === 0.0 && strpos($r['log'], 'POSTGRES_SSL_CA') !== false);
+    $nox = [];
+    exec("$php -n -r 'echo function_exists(\"pg_connect\") ? 1 : 0;' 2>&1", $nox);
+    if (($nox[0] ?? '1') === '0') {
+        $r = probe($base, [], '/metrics.php', ['php_args' => ['-n']]);
+        check('postgres: missing pgsql extension is down with a clear reason, other output intact',
+            $up($r) === 0.0 && strpos($r['log'], 'pgsql extension is not loaded') !== false && strpos($r['body'], 'php_info') !== false);
+    } else {
+        skip('postgres: missing extension', 'pgsql cannot be disabled with -n here');
+    }
+
+    // --- real server (optional) ---
+    $host = getenv('TEST_POSTGRES_HOST');
+    if ($host === false || $host === '' || getenv('TEST_POSTGRES_USER') === false) {
+        skip('Postgres server tests', 'set TEST_POSTGRES_HOST, TEST_POSTGRES_USER, TEST_POSTGRES_PASS (and optionally TEST_POSTGRES_PORT, TEST_POSTGRES_DB, TEST_POSTGRES_CA, TEST_POSTGRES_SOCKET_DIR, TEST_POSTGRES_QUOTE_USER/_PASS) to run');
+        return;
+    }
+    $pass = (string)getenv('TEST_POSTGRES_PASS');
+    $srv = $base + ['POSTGRES_HOST' => $host, 'POSTGRES_PORT' => (string)(getenv('TEST_POSTGRES_PORT') ?: '5432'),
+        'POSTGRES_USER' => (string)getenv('TEST_POSTGRES_USER'), 'POSTGRES_DB' => (string)getenv('TEST_POSTGRES_DB')];
+    $r = probe($srv + ['POSTGRES_PASS' => $pass]);
+    check('postgres: correct credentials are up', $up($r) === 1.0, substr($r['log'], 0, 200));
+    check('postgres: duration series present', metric($r['body'], 'healthcheck_duration_seconds{check="postgres"}') !== null);
+    $r = probe($srv + ['POSTGRES_PASS' => 'definitely-wrong-' . bin2hex(random_bytes(4))]);
+    check('postgres: wrong password is down', $up($r) === 0.0);
+    check('postgres: the password never appears in the response or log', strpos($r['body'] . $r['log'], $pass) === false);
+    $r = probe($srv + ['POSTGRES_PASS' => $pass, 'CHECK_SMTP' => '1', 'SMTP_PORT' => (string)free_port()]);
+    check('postgres: a failing neighbour check does not affect it', $up($r) === 1.0 && metric($r['body'], 'healthcheck_up{check="smtp"}') === 0.0);
+    $qu = getenv('TEST_POSTGRES_QUOTE_USER');
+    if ($qu !== false && $qu !== '') {
+        $r = probe([ 'POSTGRES_USER' => $qu, 'POSTGRES_PASS' => (string)getenv('TEST_POSTGRES_QUOTE_PASS')] + $srv);
+        check('postgres: a password containing quotes, backslashes and spaces works', $up($r) === 1.0, substr($r['log'], 0, 200));
+        $r = probe([ 'POSTGRES_USER' => $qu, 'POSTGRES_PASS' => "x' host=evil.example"] + $srv);
+        check('postgres: connection-string injection through the password is inert', $up($r) === 0.0 && strpos($r['log'], 'evil.example') === false);
+    } else {
+        skip('postgres: awkward password characters', 'set TEST_POSTGRES_QUOTE_USER / TEST_POSTGRES_QUOTE_PASS');
+    }
+    $ca = getenv('TEST_POSTGRES_CA');
+    if ($ca !== false && $ca !== '') {
+        $tls = $srv + ['POSTGRES_PASS' => $pass, 'POSTGRES_TLS' => '1'];
+        $r = probe($tls + ['POSTGRES_SSL_CA' => $ca]);
+        check('postgres TLS: verified connection with the right CA is up', $up($r) === 1.0, substr($r['log'], 0, 200));
+        $r = probe($tls);
+        check('postgres TLS: a certificate the system does not trust is down (verification is on)', $up($r) === 0.0);
+        $r = probe($tls + ['POSTGRES_SSL_VERIFY' => '0']);
+        check('postgres TLS: POSTGRES_SSL_VERIFY=0 encrypts without verifying', $up($r) === 1.0);
+        $sock = getenv('TEST_POSTGRES_SOCKET_DIR');
+        if ($sock !== false && is_dir($sock)) {
+            $r = probe(['POSTGRES_HOST' => $sock, 'POSTGRES_SSL_VERIFY' => '0'] + $tls);
+            check('postgres TLS: a unix-socket (unencrypted) connection is rejected', $up($r) === 0.0 && strpos($r['log'], 'not encrypted') !== false);
+        }
+    } else {
+        skip('postgres TLS', 'set TEST_POSTGRES_CA to the server certificate to run');
+    }
+}
+
 function t_redis_check(): void
 {
     $redis = start_fake('redis', 'secret', ['hcuser:aclpass']);
@@ -1177,7 +1259,7 @@ $sections = [
     'headers' => 't_headers', 'output' => 't_output', 'mail checks' => 't_mail_checks',
     'hostile backends' => 't_hostile_backends', 'config' => 't_config', 'redis check' => 't_redis_check',
     'cache' => 't_cache', 'cache untrusted' => 't_cache_untrusted', 'cache access' => 't_cache_access',
-    'single flight' => 't_single_flight', 'mysql' => 't_mysql', 'hardening' => 't_hardening',
+    'single flight' => 't_single_flight', 'mysql' => 't_mysql', 'postgres' => 't_postgres', 'hardening' => 't_hardening',
 ];
 
 $filter = null;

@@ -29,6 +29,17 @@ return [
     // 'MYSQL_SSL_CA' => '/path/to/ca.pem',   // omit to use the system trust store
     // 'MYSQL_SSL_VERIFY' => '1',              // 0 = encrypt only, no verification (weaker)
 
+    // PostgreSQL (needs the pgsql PHP extension). The role needs only LOGIN + CONNECT.
+    // 'CHECK_POSTGRES'   => '1',
+    // 'POSTGRES_HOST'    => '127.0.0.1',
+    // 'POSTGRES_PORT'    => '5432',
+    // 'POSTGRES_USER'    => 'healthcheck',
+    // 'POSTGRES_PASS'    => 'change-me',
+    // 'POSTGRES_DB'      => 'postgres',
+    // 'POSTGRES_TLS'     => '1',                 // encrypt + verify (verify-full)
+    // 'POSTGRES_SSL_CA'  => '/path/to/ca.pem',   // omit to use the system trust store (libpq 16+)
+    // 'POSTGRES_SSL_VERIFY' => '1',              // 0 = encrypt only, no verification (weaker)
+
     // Redis: monitor it, and/or use it as a result cache so extra scrapers can't hammer the
     // real services. Setting REDIS_HOST turns the cache on (CACHE_TTL=0 turns it off).
     // Use a dedicated Redis/DB with a password; TLS + CACHE_SECRET if it is not local/trusted.
