@@ -81,6 +81,32 @@ function cleanup(): void
     }
 }
 
+/** A throwaway CA plus leaf certificates (PEM = cert + key, ready for a fake server). */
+function make_pki(string $dir): array
+{
+    @mkdir($dir, 0700, true);
+    $cnf = "$dir/openssl.cnf";
+    file_put_contents($cnf, "[req]\ndistinguished_name=dn\n[dn]\n"
+        . "[v3_ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n"
+        . "[v3_srv]\nbasicConstraints=CA:FALSE\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n"
+        . "[v3_bad]\nbasicConstraints=CA:FALSE\nsubjectAltName=DNS:mail.other.example\n");
+    $cfg = ['config' => $cnf, 'private_key_bits' => 2048, 'digest_alg' => 'sha256'];
+    $caKey = openssl_pkey_new($cfg);
+    $caCert = openssl_csr_sign(openssl_csr_new(['commonName' => 'Test CA'], $caKey, $cfg), null, $caKey, 30, $cfg + ['x509_extensions' => 'v3_ca']);
+    openssl_x509_export($caCert, $caPem);
+    file_put_contents("$dir/ca.pem", $caPem);
+    $out = ['ca' => "$dir/ca.pem"];
+    foreach (['ok10' => [10, 'v3_srv'], 'ok400' => [400, 'v3_srv'], 'wrongname' => [10, 'v3_bad']] as $name => [$days, $ext]) {
+        $k = openssl_pkey_new($cfg);
+        $cert = openssl_csr_sign(openssl_csr_new(['commonName' => 'localhost'], $k, $cfg), $caCert, $caKey, $days, $cfg + ['x509_extensions' => $ext]);
+        openssl_x509_export($cert, $cp);
+        openssl_pkey_export($k, $kp);
+        file_put_contents("$dir/$name.pem", $cp . $kp);
+        $out[$name] = "$dir/$name.pem";
+    }
+    return $out;
+}
+
 function is_windows(): bool
 {
     return DIRECTORY_SEPARATOR === '\\';
@@ -279,7 +305,12 @@ function serve(string $kind, array $a): void
 {
     [$port, $mode, $dir] = $a;
     $extra = array_slice($a, 3);
-    $srv = @stream_socket_server("tcp://127.0.0.1:$port", $e, $m);
+    if ($mode === 'tls' && $kind !== 'redis') {      // implicit TLS: accept() does the handshake
+        $ctx = stream_context_create(['ssl' => ['local_cert' => (string)($extra[0] ?? ''), 'verify_peer' => false]]);
+        $srv = @stream_socket_server("tls://127.0.0.1:$port", $e, $m, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN, $ctx);
+    } else {
+        $srv = @stream_socket_server("tcp://127.0.0.1:$port", $e, $m);
+    }
     if (!$srv) {
         exit(1);
     }
@@ -298,13 +329,68 @@ function serve(string $kind, array $a): void
         }
         file_put_contents($conns, "c\n", FILE_APPEND);
         stream_set_timeout($c, 5);
-        serve_mail($c, $kind, $mode);
+        serve_mail($c, $kind, $mode, (string)($extra[0] ?? ''));
         @fclose($c);
     }
 }
 
-function serve_mail($c, string $kind, string $mode): void
+/** STARTTLS / STLS conversation, with several hostile variants selected by $mode. */
+function serve_starttls($c, string $kind, string $mode, string $pem): void
 {
+    $ready = ['smtp' => "220 Ready to start TLS\r\n", 'pop3' => "+OK Begin TLS\r\n", 'imap' => "a1 OK Begin TLS\r\n"];
+    $refuse = ['smtp' => "454 TLS not available\r\n", 'pop3' => "-ERR no TLS\r\n", 'imap' => "a1 NO TLS not available\r\n"];
+    if ($kind === 'smtp') {
+        fwrite($c, "220 fake ready\r\n");
+        fgets($c, 512);                                   // EHLO
+        if ($mode === 'starttls-nooffer') {
+            fwrite($c, "250 ok\r\n");
+            fgets($c, 512);
+            return;
+        }
+        fwrite($c, "250-fake\r\n250-STARTTLS\r\n250 8BITMIME\r\n");
+    } else {
+        fwrite($c, $kind === 'pop3' ? "+OK ready\r\n" : "* OK ready\r\n");
+    }
+    fgets($c, 512);                                       // STARTTLS / STLS / a1 STARTTLS
+    if ($mode === 'starttls-refuse') {
+        fwrite($c, $refuse[$kind]);
+        fgets($c, 512);
+        return;
+    }
+    if ($mode === 'starttls-inject') {                    // extra plaintext glued onto the reply
+        fwrite($c, $ready[$kind] . ($kind === 'imap' ? "a2 OK injected\r\n" : ($kind === 'smtp' ? "250 injected\r\n" : "+OK injected\r\n")));
+        sleep(2);
+        return;
+    }
+    fwrite($c, $ready[$kind]);
+    if ($mode === 'starttls-stall') {                     // says "go ahead", never handshakes
+        sleep(6);
+        return;
+    }
+    stream_context_set_option($c, 'ssl', 'local_cert', $pem);
+    if (@stream_socket_enable_crypto($c, true, STREAM_CRYPTO_METHOD_TLS_SERVER) !== true) {
+        return;
+    }
+    if ($kind === 'smtp') {
+        fgets($c, 512);                                   // EHLO again, now encrypted
+        fwrite($c, "250 ok\r\n");
+    } elseif ($kind === 'pop3') {
+        fgets($c, 512);                                   // QUIT
+        fwrite($c, "+OK bye\r\n");
+        return;
+    } else {
+        fgets($c, 512);                                   // a2 NOOP
+        fwrite($c, "a2 OK done\r\n");
+    }
+    fgets($c, 512);                                       // QUIT / a3 LOGOUT
+}
+
+function serve_mail($c, string $kind, string $mode, string $pem = ''): void
+{
+    if (strncmp($mode, 'starttls', 8) === 0) {
+        serve_starttls($c, $kind, $mode, $pem);
+        return;
+    }
     if (strncmp($mode, 'slow', 4) === 0) {
         usleep((int)((float)substr($mode, 4) * 1000000));
     }
@@ -963,6 +1049,131 @@ function t_postgres(): void
     }
 }
 
+function t_starttls(): void
+{
+    if (!extension_loaded('openssl')) {
+        skip('STARTTLS and certificate expiry', 'openssl not loaded');
+        return;
+    }
+    $pki = make_pki($GLOBALS['T']['tmp'] . '/pki');
+    $trust = ['php_args' => ['-d', 'openssl.cafile=' . $pki['ca']]];   // make the exporter trust the test CA
+    $base = ['ALLOW_IPS' => '127.0.0.1', 'CHECK_TIMEOUT' => '3', 'CACHE_TTL' => '0'];
+    $day = 86400;
+    $env = function (string $kind, array $fake, array $extra = []) use ($base): array {
+        $K = strtoupper($kind);
+        return $extra + $base + ["CHECK_$K" => '1', "{$K}_HOST" => '127.0.0.1', "{$K}_PORT" => (string)$fake['port']];
+    };
+    $up = function (array $r, string $kind): ?float {
+        return metric($r['body'], 'healthcheck_up{check="' . $kind . '"}');
+    };
+    $exp = function (array $r, string $kind): ?float {
+        return metric($r['body'], 'healthcheck_tls_cert_expiry_seconds{check="' . $kind . '"}');
+    };
+
+    foreach (['smtp', 'imap', 'pop3'] as $kind) {
+        $K = strtoupper($kind);
+        $f = start_fake($kind, 'starttls', [$pki['ok10']]);
+        $r = probe($env($kind, $f, ["{$K}_STARTTLS" => '1']), [], '/metrics.php', $trust);
+        check("$kind STARTTLS: verified upgrade works and the check is up", $up($r, $kind) === 1.0, substr($r['log'], 0, 300));
+        $e = $exp($r, $kind);
+        check("$kind STARTTLS: certificate expiry reported (~10 days)", $e !== null && $e > 9.9 * $day && $e <= 10 * $day, (string)$e);
+        $r = probe($env($kind, $f, ["{$K}_STARTTLS" => '1']));
+        check("$kind STARTTLS: a certificate from an untrusted CA is down (verification is on)", $up($r, $kind) === 0.0 && $exp($r, $kind) === null);
+
+        $f = start_fake($kind, 'starttls-refuse', [$pki['ok10']]);
+        $r = probe($env($kind, $f, ["{$K}_STARTTLS" => '1']), [], '/metrics.php', $trust);
+        check("$kind STARTTLS refused by the server: down, no plaintext fallback", $up($r, $kind) === 0.0 && strpos($r['log'], 'refused') !== false);
+
+        $f = start_fake($kind, 'starttls-inject', [$pki['ok10']]);
+        $r = probe($env($kind, $f, ["{$K}_STARTTLS" => '1']), [], '/metrics.php', $trust);
+        check("$kind STARTTLS: plaintext injected after the go-ahead is rejected", $up($r, $kind) === 0.0 && strpos($r['log'], 'injection') !== false, substr($r['log'], 0, 300));
+
+        $f = start_fake($kind, 'starttls', [$pki['wrongname']]);
+        $r = probe($env($kind, $f, ["{$K}_STARTTLS" => '1']), [], '/metrics.php', $trust);
+        check("$kind STARTTLS: a certificate for another host name is down", $up($r, $kind) === 0.0);
+
+        $f = start_fake($kind, 'starttls-stall', [$pki['ok10']]);
+        $t0 = microtime(true);
+        $r = probe($env($kind, $f, ["{$K}_STARTTLS" => '1']), [], '/metrics.php', $trust);
+        check("$kind STARTTLS: a server that never completes the handshake times out",
+            $up($r, $kind) === 0.0 && microtime(true) - $t0 < 8.0, sprintf('%.1fs', microtime(true) - $t0));
+
+        $f = start_fake($kind, 'ok');
+        $r = probe($env($kind, $f, ["{$K}_STARTTLS" => '1', "{$K}_TLS" => '1']));
+        check("$kind: {$K}_TLS and {$K}_STARTTLS together are rejected", $up($r, $kind) === 0.0 && strpos($r['log'], 'mutually exclusive') !== false);
+        $r = probe($env($kind, $f));
+        check("$kind: no TLS, no expiry series", $up($r, $kind) === 1.0 && strpos($r['body'], 'healthcheck_tls_cert_expiry_seconds') === false);
+    }
+    $f = start_fake('smtp', 'starttls-nooffer', [$pki['ok10']]);
+    $r = probe($env('smtp', $f, ['SMTP_STARTTLS' => '1']), [], '/metrics.php', $trust);
+    check('smtp STARTTLS not offered in EHLO: down, no plaintext fallback', $up($r, 'smtp') === 0.0 && strpos($r['log'], 'does not offer STARTTLS') !== false);
+
+    // implicit TLS reports expiry too (a 400 day certificate)
+    $f = start_fake('smtp', 'tls', [$pki['ok400']]);
+    $w = start_web($env('smtp', $f, ['SMTP_TLS' => '1']), $trust);
+    $r = http($w);
+    $e = $exp($r, 'smtp');
+    check('smtp implicit TLS: up, expiry reported (~400 days)', $up($r, 'smtp') === 1.0 && $e !== null && $e > 399.9 * $day && $e <= 400 * $day, substr(web_log($w), 0, 300));
+    $j = json_of(http($w, '/metrics.php?format=json'));
+    check('JSON view carries tls_cert_expires_in_seconds for that service',
+        isset($j['services']['smtp']['tls_cert_expires_in_seconds']) && $j['services']['smtp']['tls_cert_expires_in_seconds'] > 399 * $day);
+    stop_proc($w['proc']);
+
+    // the expiry survives the result cache, and a forged/garbled one is just a miss
+    $smtp = start_fake('smtp', 'tls', [$pki['ok400']]);
+    $redis = start_fake('redis', 'secret');
+    $cenv = cache_env($smtp, $redis, ['SMTP_TLS' => '1']);
+    $w = start_web($cenv, $trust);
+    $first = http($w);
+    $hit = http($w);
+    $e1 = $exp($first, 'smtp');
+    $e2 = $exp($hit, 'smtp');
+    check('cache: first scrape live with expiry; second is a cache hit with the same expiry (to within seconds)',
+        metric($hit['body'], 'healthcheck_cache_hit') === 1.0 && $e1 !== null && $e2 !== null && abs($e1 - $e2) < 5.0);
+    $rc = rc($redis);
+    $key = cache_keys($rc)[0] ?? 'x';
+    $entry = json_decode((string)rcmd($rc, ['GETRANGE', $key, '0', '4095']), true);
+    check('cache: the entry stores the absolute notAfter time, nothing else about the certificate',
+        is_array($entry) && array_keys($entry['certs'] ?? []) === ['smtp'] && is_int($entry['certs']['smtp']));
+    $garbled = [
+        'certs not an array' => 'x', 'unknown check' => ['mysql' => time() + 100], 'string value' => ['smtp' => 'soon'],
+        'negative' => ['smtp' => -5], 'beyond year 2100' => ['smtp' => 9999999999], 'float' => ['smtp' => 1900000000.5],
+    ];
+    $bad = [];
+    foreach ($garbled as $name => $c) {
+        $d = $entry;
+        $d['certs'] = $c;
+        rcmd($rc, ['SET', $key, json_encode($d)]);
+        $r = http($w);
+        $miss = metric($r['body'], 'healthcheck_cache_hit') === 0.0 && $up($r, 'smtp') === 1.0;
+        $fixed = metric(http($w)['body'], 'healthcheck_cache_hit') === 1.0;
+        if (!$miss || !$fixed) {
+            $bad[] = $name;
+        }
+    }
+    check('cache: ' . count($garbled) . ' malformed certs fields are each a plain miss, then overwritten', !$bad, 'failed: ' . implode(', ', $bad));
+    stop_proc($w['proc']);
+
+    // with CACHE_SECRET the signature covers the expiry: changing or removing it is rejected
+    $w = start_web(cache_env($smtp, $redis, ['SMTP_TLS' => '1', 'CACHE_SECRET' => 'a-long-enough-secret']), $trust);
+    rcmd($rc, ['DEL', $key]);
+    http($w);
+    $signed = json_decode((string)rcmd($rc, ['GETRANGE', $key, '0', '4095']), true);
+    check('signed cache entry includes certs and a signature', isset($signed['sig'], $signed['certs']['smtp']));
+    $t = $signed;
+    $t['certs']['smtp'] += 86400 * 365;              // pretend the certificate is good for another year
+    rcmd($rc, ['SET', $key, json_encode($t)]);
+    check('CACHE_SECRET: a tampered expiry is rejected (miss)', metric(http($w)['body'], 'healthcheck_cache_hit') === 0.0);
+    rcmd($rc, ['SET', $key, json_encode($signed)]);
+    check('...while the untouched signed entry is a hit', metric(http($w)['body'], 'healthcheck_cache_hit') === 1.0);
+    $t = $signed;
+    unset($t['certs']);
+    rcmd($rc, ['SET', $key, json_encode($t)]);
+    check('CACHE_SECRET: removing the expiry from a signed entry is rejected (miss)', metric(http($w)['body'], 'healthcheck_cache_hit') === 0.0);
+    stop_proc($w['proc']);
+    fclose($rc);
+}
+
 function t_redis_check(): void
 {
     $redis = start_fake('redis', 'secret', ['hcuser:aclpass']);
@@ -1259,7 +1470,7 @@ $sections = [
     'headers' => 't_headers', 'output' => 't_output', 'mail checks' => 't_mail_checks',
     'hostile backends' => 't_hostile_backends', 'config' => 't_config', 'redis check' => 't_redis_check',
     'cache' => 't_cache', 'cache untrusted' => 't_cache_untrusted', 'cache access' => 't_cache_access',
-    'single flight' => 't_single_flight', 'mysql' => 't_mysql', 'postgres' => 't_postgres', 'hardening' => 't_hardening',
+    'single flight' => 't_single_flight', 'mysql' => 't_mysql', 'postgres' => 't_postgres', 'hardening' => 't_hardening', 'starttls' => 't_starttls',
 ];
 
 $filter = null;

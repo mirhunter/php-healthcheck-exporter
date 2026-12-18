@@ -34,9 +34,11 @@ declare(strict_types=1);
  *                     (default 15; 0 = off; keep it a bit below your scrape_interval) so
  *                     extra scrapers can't hammer the real services. CACHE_TIMEOUT(1),
  *                     CACHE_SECRET (HMAC-signs entries), REDIS_PREFIX. Fails open.
- *   CHECK_POP3=1|0    POP3_HOST POP3_PORT(110)    POP3_TLS=1 for implicit TLS (995)
- *   CHECK_IMAP=1|0    IMAP_HOST IMAP_PORT(143)    IMAP_TLS=1 for implicit TLS (993)
- *   CHECK_SMTP=1|0    SMTP_HOST SMTP_PORT(25)     SMTP_TLS=1 for implicit TLS (465)
+ *   CHECK_POP3=1|0    POP3_HOST POP3_PORT(110)    POP3_TLS=1 implicit TLS (995) | POP3_STARTTLS=1 (STLS)
+ *   CHECK_IMAP=1|0    IMAP_HOST IMAP_PORT(143)    IMAP_TLS=1 implicit TLS (993) | IMAP_STARTTLS=1
+ *   CHECK_SMTP=1|0    SMTP_HOST SMTP_PORT(25)     SMTP_TLS=1 implicit TLS (465) | SMTP_STARTTLS=1 (587)
+ *                     STARTTLS verifies the certificate, never falls back to plaintext, and is
+ *                     mutually exclusive with *_TLS. TLS checks also export the cert expiry.
  *   SMTP_EHLO         name announced in EHLO (default: this host's name)
  *   CHECK_TIMEOUT=5   per-check timeout in seconds (1-60)
  *
@@ -157,12 +159,13 @@ function env_bool(string $name): bool
 }
 
 /**
- * Read one full reply (handles SMTP "250-" continuation lines); returns the last line.
+ * Read one full reply (handles SMTP "250-" continuation lines); returns every line.
  * Bounded by a line cap and the per-check deadline so a hostile or broken server that
  * keeps sending lines can't hold the request open.
  */
-function read_reply($fp, bool $multiline): string
+function read_reply_lines($fp, bool $multiline): array
 {
+    $lines = [];
     for ($i = 0; $i < 100; $i++) {
         if (microtime(true) > check_deadline()) {
             throw new RuntimeException('check deadline exceeded');
@@ -171,18 +174,81 @@ function read_reply($fp, bool $multiline): string
         if ($line === false) {
             throw new RuntimeException('connection closed or timed out');
         }
+        $lines[] = rtrim($line);
         if (!($multiline && isset($line[3]) && $line[3] === '-')) {
-            return rtrim($line);
+            return $lines;
         }
     }
     throw new RuntimeException('reply too long');
 }
 
-function open_socket(string $host, int $port, bool $tls, int $timeout, array $ssl = [])
+/** The last line of a reply (the status line). */
+function read_reply($fp, bool $multiline): string
+{
+    $lines = read_reply_lines($fp, $multiline);
+    return (string)end($lines);
+}
+
+/** IMAP: skip untagged lines until the tagged completion for $tag (bounded). */
+function read_imap_tagged($fp, string $tag): string
+{
+    for ($i = 0; $i < 100; $i++) {
+        $line = read_reply($fp, false);
+        if (strncmp($line, $tag . ' ', strlen($tag) + 1) === 0) {
+            return $line;
+        }
+    }
+    throw new RuntimeException('no tagged IMAP reply');
+}
+
+/** Plausible certificate expiry (unix time): after 1970, before 2100. */
+function valid_cert_ts($t): bool
+{
+    return is_int($t) && $t > 0 && $t <= 4102444800;
+}
+
+/** notAfter (unix time) of the certificate the peer presented on this TLS stream, or null. */
+function peer_cert_not_after($fp): ?int
+{
+    if (!function_exists('openssl_x509_parse')) {
+        return null;
+    }
+    $cert = stream_context_get_params($fp)['options']['ssl']['peer_certificate'] ?? null;
+    $info = $cert ? @openssl_x509_parse($cert) : false;
+    $t = is_array($info) ? ($info['validTo_time_t'] ?? null) : null;
+    return valid_cert_ts($t) ? $t : null;
+}
+
+/**
+ * Upgrade a plain connection to TLS after the server agreed to STARTTLS/STLS. The certificate
+ * chain and host name are verified (the stream context was set up by open_socket). Refuses if
+ * any plaintext is already buffered: a hostile server or on-path attacker can append bytes to
+ * its "go ahead" reply so they get read as if they came over the encrypted channel.
+ */
+function starttls_upgrade($fp): void
+{
+    if ((stream_get_meta_data($fp)['unread_bytes'] ?? 0) > 0) {
+        throw new RuntimeException('unexpected data after the STARTTLS reply (possible injection)');
+    }
+    if (@stream_socket_enable_crypto($fp, true, STREAM_CRYPTO_METHOD_TLS_CLIENT) !== true) {
+        throw new RuntimeException('TLS handshake failed: ' . (error_get_last()['message'] ?? ''));
+    }
+}
+
+function open_socket(string $host, int $port, bool $tls, int $timeout, array $ssl = [], bool $starttls = false)
 {
     check_deadline(microtime(true) + $timeout);
-    if ($tls && !in_array('ssl', stream_get_transports(), true)) {
+    if (($tls || $starttls) && !in_array('ssl', stream_get_transports(), true)) {
         throw new RuntimeException('TLS requested but this PHP has no ssl stream transport (openssl missing)');
+    }
+    $opts = [];
+    if ($tls || $starttls) {
+        // capture_peer_cert lets us report the certificate's expiry.
+        $opts['ssl'] = $ssl + ['capture_peer_cert' => true];
+        if ($starttls) {
+            // Applied later by starttls_upgrade(): verify the chain and the host name.
+            $opts['ssl'] += ['verify_peer' => true, 'verify_peer_name' => true, 'peer_name' => $host];
+        }
     }
     $fp = @stream_socket_client(
         ($tls ? 'ssl://' : 'tcp://') . "$host:$port",
@@ -190,7 +256,7 @@ function open_socket(string $host, int $port, bool $tls, int $timeout, array $ss
         $errstr,
         $timeout,
         STREAM_CLIENT_CONNECT,
-        stream_context_create($ssl ? ['ssl' => $ssl] : [])
+        stream_context_create($opts)
     );
     if (!$fp) {
         throw new RuntimeException("connect failed: $errstr ($errno)");
@@ -199,7 +265,7 @@ function open_socket(string $host, int $port, bool $tls, int $timeout, array $ss
     return $fp;
 }
 
-function check_mysql(int $timeout): void
+function check_mysql(int $timeout): ?int
 {
     if (!extension_loaded('mysqli')) {
         throw new RuntimeException('mysqli extension is not loaded (install php-mysql / php-mysqli)');
@@ -253,18 +319,25 @@ function check_mysql(int $timeout): void
     if (!$ok) {
         throw new RuntimeException($db->connect_error ?? 'connect failed');
     }
+    $notAfter = null;
     if ($tls) {
         // Never accept a silent downgrade (or a unix-socket connection, e.g. host "localhost").
-        $r = $db->query("SHOW SESSION STATUS LIKE 'Ssl_cipher'");
-        $row = $r ? $r->fetch_row() : null;
-        if (!$row || ($row[1] ?? '') === '') {
+        $r = $db->query("SHOW SESSION STATUS WHERE Variable_name IN ('Ssl_cipher', 'Ssl_server_not_after')");
+        $st = [];
+        while ($r && ($row = $r->fetch_row())) {
+            $st[(string)$row[0]] = (string)$row[1];
+        }
+        if (($st['Ssl_cipher'] ?? '') === '') {
             throw new RuntimeException('MYSQL_TLS is set but the connection is not encrypted');
         }
+        $t = strtotime($st['Ssl_server_not_after'] ?? '');
+        $notAfter = $t !== false && valid_cert_ts($t) ? $t : null;
     }
     if (!$db->query('SELECT 1')) {
         throw new RuntimeException('query failed: ' . $db->error);
     }
     $db->close();
+    return $notAfter;
 }
 
 /** Quote one libpq connection-string value: 'a b' with \ and ' escaped. */
@@ -273,7 +346,7 @@ function pg_quote(string $v): string
     return "'" . str_replace(['\\', "'"], ['\\\\', "\\'"], $v) . "'";
 }
 
-function check_postgres(int $timeout): void
+function check_postgres(int $timeout): ?int
 {
     if (!function_exists('pg_connect')) {
         throw new RuntimeException('pgsql extension is not loaded (install php-pgsql)');
@@ -355,48 +428,82 @@ function check_postgres(int $timeout): void
     } finally {
         @pg_close($conn);
     }
+    return null; // libpq does not expose the server certificate
 }
 
-function check_pop3(int $timeout): void
+/** Open a mail connection: plain, implicit TLS (*_TLS) or STARTTLS (*_STARTTLS); never both. */
+function open_mail(string $label, string $host, int $port, bool $tls, bool $starttls, int $timeout)
 {
-    $fp = open_socket(
-        env_str('POP3_HOST', '127.0.0.1'),
-        (int)env_str('POP3_PORT', '110'),
-        env_bool('POP3_TLS'),
-        $timeout
-    );
+    if ($tls && $starttls) {
+        throw new RuntimeException("{$label}_TLS (implicit TLS) and {$label}_STARTTLS are mutually exclusive");
+    }
+    return open_socket($host, $port, $tls, $timeout, [], $starttls);
+}
+
+function check_pop3(int $timeout): ?int
+{
+    $starttls = env_bool('POP3_STARTTLS');
+    $fp = open_mail('POP3', env_str('POP3_HOST', '127.0.0.1'), (int)env_str('POP3_PORT', '110'),
+        env_bool('POP3_TLS'), $starttls, $timeout);
     $banner = read_reply($fp, false);
     if (strncmp($banner, '+OK', 3) !== 0) {
         throw new RuntimeException("bad banner: $banner");
     }
-    fwrite($fp, "QUIT\r\n");
+    if ($starttls) {
+        fwrite($fp, "STLS\r\n");
+        $r = read_reply($fp, false);
+        if (strncmp($r, '+OK', 3) !== 0) {
+            throw new RuntimeException("STLS refused: $r"); // never carry on in plaintext
+        }
+        starttls_upgrade($fp);
+        fwrite($fp, "QUIT\r\n");
+        $r = read_reply($fp, false); // proves the encrypted channel works
+        if (strncmp($r, '+OK', 3) !== 0) {
+            throw new RuntimeException("bad reply after TLS: $r");
+        }
+    } else {
+        fwrite($fp, "QUIT\r\n");
+    }
+    $na = peer_cert_not_after($fp);
     fclose($fp);
+    return $na;
 }
 
-function check_imap(int $timeout): void
+function check_imap(int $timeout): ?int
 {
-    $fp = open_socket(
-        env_str('IMAP_HOST', '127.0.0.1'),
-        (int)env_str('IMAP_PORT', '143'),
-        env_bool('IMAP_TLS'),
-        $timeout
-    );
+    $starttls = env_bool('IMAP_STARTTLS');
+    $fp = open_mail('IMAP', env_str('IMAP_HOST', '127.0.0.1'), (int)env_str('IMAP_PORT', '143'),
+        env_bool('IMAP_TLS'), $starttls, $timeout);
     $banner = read_reply($fp, false);
     if (strncmp($banner, '* OK', 4) !== 0) {
         throw new RuntimeException("bad banner: $banner");
     }
-    fwrite($fp, "a1 LOGOUT\r\n");
+    if ($starttls) {
+        fwrite($fp, "a1 STARTTLS\r\n");
+        $r = read_imap_tagged($fp, 'a1');
+        if (strncmp($r, 'a1 OK', 5) !== 0) {
+            throw new RuntimeException("STARTTLS refused: $r"); // never carry on in plaintext
+        }
+        starttls_upgrade($fp);
+        fwrite($fp, "a2 NOOP\r\n");
+        $r = read_imap_tagged($fp, 'a2'); // proves the encrypted channel works
+        if (strncmp($r, 'a2 OK', 5) !== 0) {
+            throw new RuntimeException("bad reply after TLS: $r");
+        }
+        fwrite($fp, "a3 LOGOUT\r\n");
+    } else {
+        fwrite($fp, "a1 LOGOUT\r\n");
+    }
+    $na = peer_cert_not_after($fp);
     fclose($fp);
+    return $na;
 }
 
-function check_smtp(int $timeout): void
+function check_smtp(int $timeout): ?int
 {
-    $fp = open_socket(
-        env_str('SMTP_HOST', '127.0.0.1'),
-        (int)env_str('SMTP_PORT', '25'),
-        env_bool('SMTP_TLS'),
-        $timeout
-    );
+    $starttls = env_bool('SMTP_STARTTLS');
+    $fp = open_mail('SMTP', env_str('SMTP_HOST', '127.0.0.1'), (int)env_str('SMTP_PORT', '25'),
+        env_bool('SMTP_TLS'), $starttls, $timeout);
     $banner = read_reply($fp, true);
     if (strncmp($banner, '220', 3) !== 0) {
         throw new RuntimeException("bad banner: $banner");
@@ -407,12 +514,36 @@ function check_smtp(int $timeout): void
         $ehlo = gethostname() ?: 'localhost';
     }
     fwrite($fp, "EHLO $ehlo\r\n");
-    $reply = read_reply($fp, true);
-    if (strncmp($reply, '250', 3) !== 0) {
-        throw new RuntimeException("bad EHLO reply: $reply");
+    $lines = read_reply_lines($fp, true);
+    if (strncmp((string)end($lines), '250', 3) !== 0) {
+        throw new RuntimeException('bad EHLO reply: ' . end($lines));
+    }
+    if ($starttls) {
+        $offered = false;
+        foreach ($lines as $l) {
+            if (preg_match('/^250[ -]STARTTLS\s*$/i', $l)) {
+                $offered = true;
+            }
+        }
+        if (!$offered) {
+            throw new RuntimeException('server does not offer STARTTLS'); // never carry on in plaintext
+        }
+        fwrite($fp, "STARTTLS\r\n");
+        $r = read_reply($fp, false);
+        if (strncmp($r, '220', 3) !== 0) {
+            throw new RuntimeException("STARTTLS refused: $r");
+        }
+        starttls_upgrade($fp);
+        fwrite($fp, "EHLO $ehlo\r\n"); // RFC 3207: greet again over TLS; proves the channel works
+        $r = read_reply($fp, true);
+        if (strncmp($r, '250', 3) !== 0) {
+            throw new RuntimeException("bad EHLO reply after TLS: $r");
+        }
     }
     fwrite($fp, "QUIT\r\n");
+    $na = peer_cert_not_after($fp);
     fclose($fp);
+    return $na;
 }
 
 /* ---- Minimal Redis client (RESP over a socket; no phpredis needed) ---- */
@@ -527,14 +658,16 @@ function redis_connect(int $timeout)
     return $fp;
 }
 
-function check_redis(int $timeout): void
+function check_redis(int $timeout): ?int
 {
     $fp = redis_connect($timeout);
     $reply = redis_cmd($fp, ['PING'], $timeout);
+    $na = env_bool('REDIS_TLS') ? peer_cert_not_after($fp) : null;
     fclose($fp);
     if ($reply !== 'PONG') {
         throw new RuntimeException('unexpected PING reply');
     }
+    return $na;
 }
 
 /* ---- Result cache (Redis): rate-limits the real checks to once per CACHE_TTL ---- */
@@ -569,9 +702,9 @@ function cache_key(array $names): string
         'mysql' => ['MYSQL_HOST', 'MYSQL_PORT', 'MYSQL_USER', 'MYSQL_DB', 'MYSQL_TLS', 'MYSQL_SSL_CA', 'MYSQL_SSL_VERIFY'],
         'postgres' => ['POSTGRES_HOST', 'POSTGRES_PORT', 'POSTGRES_USER', 'POSTGRES_DB', 'POSTGRES_TLS', 'POSTGRES_SSL_CA', 'POSTGRES_SSL_VERIFY'],
         'redis' => ['REDIS_HOST', 'REDIS_PORT', 'REDIS_USER', 'REDIS_DB', 'REDIS_TLS', 'REDIS_SSL_CA'],
-        'pop3'  => ['POP3_HOST', 'POP3_PORT', 'POP3_TLS'],
-        'imap'  => ['IMAP_HOST', 'IMAP_PORT', 'IMAP_TLS'],
-        'smtp'  => ['SMTP_HOST', 'SMTP_PORT', 'SMTP_TLS'],
+        'pop3'  => ['POP3_HOST', 'POP3_PORT', 'POP3_TLS', 'POP3_STARTTLS'],
+        'imap'  => ['IMAP_HOST', 'IMAP_PORT', 'IMAP_TLS', 'IMAP_STARTTLS'],
+        'smtp'  => ['SMTP_HOST', 'SMTP_PORT', 'SMTP_TLS', 'SMTP_STARTTLS'],
     ];
     $fingerprint = [];
     foreach ($names as $n) {
@@ -586,21 +719,30 @@ function cache_key(array $names): string
  * Canonical string that the optional HMAC covers. It includes the KEY, so a validly signed
  * entry copied under a different key (another site sharing this Redis and secret) is rejected.
  */
-function cache_canonical(string $key, int $ts, array $results): string
+function cache_canonical(string $key, int $ts, array $results, array $certs = []): string
 {
     ksort($results);
     $parts = [];
     foreach ($results as $n => [$up, $secs]) {
         $parts[] = $n . ':' . $up . ':' . sprintf('%.6f', $secs);
     }
-    return 'hc2|' . $key . '|' . $ts . '|' . implode(',', $parts);
+    $out = 'hc2|' . $key . '|' . $ts . '|' . implode(',', $parts);
+    if ($certs) { // certificate expiries are covered by the signature too
+        ksort($certs);
+        $c = [];
+        foreach ($certs as $n => $t) {
+            $c[] = $n . '=' . $t;
+        }
+        $out .= '|certs:' . implode(',', $c);
+    }
+    return $out;
 }
 
 /**
  * Read and strictly validate the cached entry. The contents are untrusted: ANY deviation
  * (bad JSON, wrong check set, out-of-range values, future or expired timestamp, and a bad
  * or missing signature when CACHE_SECRET is set) is a plain cache miss, never an error.
- * Returns ['results' => name => [up, seconds], 'age' => int] or null.
+ * Returns ['results' => name => [up, seconds], 'certs' => name => notAfter, 'age' => int] or null.
  */
 function cache_get($fp, string $key, int $ttl, array $names, int $cto): ?array
 {
@@ -632,17 +774,29 @@ function cache_get($fp, string $key, int $ttl, array $names, int $cto): ?array
         }
         $results[$n] = [$up, (float)$secs];
     }
+    $certs = [];
+    if (array_key_exists('certs', $d)) { // optional: certificate expiries (unix time)
+        if (!is_array($d['certs'])) {
+            return null;
+        }
+        foreach ($d['certs'] as $n => $t) {
+            if (!in_array($n, $names, true) || !valid_cert_ts($t)) {
+                return null;
+            }
+            $certs[$n] = $t;
+        }
+    }
     $secret = env_str('CACHE_SECRET');
     if ($secret !== '') {
         $sig = $d['sig'] ?? null;
-        if (!is_string($sig) || !hash_equals(hash_hmac('sha256', cache_canonical($key, $d['ts'], $results), $secret), $sig)) {
+        if (!is_string($sig) || !hash_equals(hash_hmac('sha256', cache_canonical($key, $d['ts'], $results, $certs), $secret), $sig)) {
             return null;
         }
     }
-    return ['results' => $results, 'age' => max(0, $age)];
+    return ['results' => $results, 'certs' => $certs, 'age' => max(0, $age)];
 }
 
-function cache_put($fp, string $key, array $results, int $ttl, int $cto): void
+function cache_put($fp, string $key, array $results, array $certs, int $ttl, int $cto): void
 {
     $clean = [];
     foreach ($results as $n => [$up, $secs]) {
@@ -650,9 +804,12 @@ function cache_put($fp, string $key, array $results, int $ttl, int $cto): void
     }
     $ts = time();
     $entry = ['v' => 1, 'ts' => $ts, 'results' => $clean];
+    if ($certs) {
+        $entry['certs'] = $certs;
+    }
     $secret = env_str('CACHE_SECRET');
     if ($secret !== '') {
-        $entry['sig'] = hash_hmac('sha256', cache_canonical($key, $ts, $clean), $secret);
+        $entry['sig'] = hash_hmac('sha256', cache_canonical($key, $ts, $clean, $certs), $secret);
     }
     if (redis_cmd($fp, ['SET', $key, json_encode($entry), 'EX', (string)$ttl], $cto) !== 'OK') {
         throw new RuntimeException('cache write refused');
@@ -667,22 +824,29 @@ function cache_unlock($fp, string $lockKey, string $token, int $cto): void
     }
 }
 
-/** Run every enabled check live: name => [up(0|1), seconds]. */
+/**
+ * Run every enabled check live. Returns [results, certs]: results is name => [up(0|1), seconds],
+ * certs is name => notAfter (unix time) for the checks that saw a TLS certificate and passed.
+ */
 function run_checks(array $checks, array $names, int $timeout): array
 {
     $results = [];
+    $certs = [];
     foreach ($names as $name) {
         $t = microtime(true);
         try {
-            $checks[$name]($timeout);
+            $na = $checks[$name]($timeout);
             $up = 1;
+            if (valid_cert_ts($na)) {
+                $certs[$name] = $na;
+            }
         } catch (Throwable $e) {
             $up = 0;
             error_log("healthcheck $name failed: " . log_safe($e->getMessage()));
         }
         $results[$name] = [$up, microtime(true) - $t];
     }
-    return $results;
+    return [$results, $certs];
 }
 
 /**
@@ -690,6 +854,7 @@ function run_checks(array $checks, array $names, int $timeout): array
  * reachable, otherwise run live. Fails open: any cache problem just means running the checks.
  * Concurrent requests share one run (single-flight lock). Returns [results, cache] where
  * cache is null (caching off) or ['available' => bool, 'hit' => bool, 'age' => int].
+ * Returns [results, cache, certs].
  */
 function get_results(array $checks, int $timeout): array
 {
@@ -701,7 +866,8 @@ function get_results(array $checks, int $timeout): array
     }
     $ttl = $names ? cache_ttl() : 0;
     if ($ttl === 0) {
-        return [run_checks($checks, $names, $timeout), null];
+        [$results, $certs] = run_checks($checks, $names, $timeout);
+        return [$results, null, $certs];
     }
 
     $secret = env_str('CACHE_SECRET');
@@ -740,7 +906,7 @@ function get_results(array $checks, int $timeout): array
         }
         if ($hit !== null) {
             fclose($fp);
-            return [$hit['results'], ['available' => true, 'hit' => true, 'age' => $hit['age']]];
+            return [$hit['results'], ['available' => true, 'hit' => true, 'age' => $hit['age']], $hit['certs']];
         }
     } catch (Throwable $e) {
         error_log('healthcheck cache unavailable: ' . log_safe($e->getMessage()));
@@ -751,11 +917,11 @@ function get_results(array $checks, int $timeout): array
         $fp = null;
     }
 
-    $results = run_checks($checks, $names, $timeout);
+    [$results, $certs] = run_checks($checks, $names, $timeout);
 
     if ($fp !== null && $state['available']) {
         try {
-            cache_put($fp, $key, $results, $ttl, $cto);
+            cache_put($fp, $key, $results, $certs, $ttl, $cto);
             if ($token !== null) {
                 cache_unlock($fp, $key . ':lock', $token, $cto);
             }
@@ -766,7 +932,7 @@ function get_results(array $checks, int $timeout): array
             fclose($fp);
         }
     }
-    return [$results, $state];
+    return [$results, $state, $certs];
 }
 
 function label_escape(string $s): string
@@ -919,14 +1085,17 @@ $checks = [
     'redis' => 'check_redis',
 ];
 
-// name => [up(0|1), seconds]; $cache is null when caching is off.
-[$results, $cache] = get_results($checks, $timeout);
+// name => [up(0|1), seconds]; $cache is null when caching is off; $certs is name => notAfter.
+[$results, $cache, $certs] = get_results($checks, $timeout);
 
 // ?format=json: same data with literal true/false per service (browsers, scripts).
 if (($_GET['format'] ?? '') === 'json') {
     $services = [];
     foreach ($results as $name => [$up, $secs]) {
         $services[$name] = ['healthy' => $up === 1, 'duration_seconds' => round($secs, 6)];
+        if (isset($certs[$name])) {
+            $services[$name]['tls_cert_expires_in_seconds'] = $certs[$name] - time();
+        }
     }
     harden_headers();
     header('Content-Type: application/json');
@@ -964,6 +1133,15 @@ if ($results) {
     echo "# TYPE healthcheck_duration_seconds gauge\n";
     foreach ($results as $name => [$up, $secs]) {
         printf("healthcheck_duration_seconds{check=\"%s\"} %.6f\n", $name, $secs);
+    }
+    if ($certs) {
+        echo "# HELP healthcheck_tls_cert_expiry_seconds Seconds until the TLS certificate the check saw expires.\n";
+        echo "# TYPE healthcheck_tls_cert_expiry_seconds gauge\n";
+        foreach ($results as $name => $_) {
+            if (isset($certs[$name])) {
+                printf("healthcheck_tls_cert_expiry_seconds{check=\"%s\"} %d\n", $name, $certs[$name] - time());
+            }
+        }
     }
 }
 

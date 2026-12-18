@@ -123,6 +123,7 @@ error, or does not return an array is logged to the PHP error log and treated as
  SMTP_HOST        127.0.0.1
  SMTP_PORT        25
  SMTP_TLS         off          1 = implicit TLS (port 465)
+ SMTP_STARTTLS    off          1 = upgrade a plain port (587) with STARTTLS; not with SMTP_TLS.
  SMTP_EHLO        (hostname)   Name announced in EHLO; set it to avoid sending this
                                machine's real hostname to the mail server.
 
@@ -130,11 +131,13 @@ error, or does not return an array is logged to the PHP error log and treated as
  IMAP_HOST        127.0.0.1
  IMAP_PORT        143
  IMAP_TLS         off          1 = implicit TLS (port 993)
+ IMAP_STARTTLS    off          1 = upgrade a plain port (143) with STARTTLS; not with IMAP_TLS.
 
  CHECK_POP3       off
  POP3_HOST        127.0.0.1
  POP3_PORT        110
  POP3_TLS         off          1 = implicit TLS (port 995)
+ POP3_STARTTLS    off          1 = upgrade a plain port (110) with STLS; not with POP3_TLS.
 ```
 
 Each check is off unless its `CHECK_*` toggle is truthy.
@@ -155,10 +158,20 @@ healthcheck_scrape_duration_seconds 0.062682
  healthcheck_up{check}                   gauge  1 = check passed, 0 = failed
  healthcheck_duration_seconds{check}     gauge  Seconds the check took (also
                                                 recorded for failures/timeouts)
+ healthcheck_tls_cert_expiry_seconds{check}
+                                         gauge  Seconds until the TLS certificate the
+                                                check saw expires (only for checks that
+                                                used TLS and passed)
  healthcheck_scrape_duration_seconds     gauge  Total time for all enabled checks
 ```
 
 `healthcheck_up` and `healthcheck_duration_seconds` only appear for enabled checks.
+`healthcheck_tls_cert_expiry_seconds` appears for the mail checks (`*_TLS` or `*_STARTTLS`),
+Redis (`REDIS_TLS`) and MySQL (`MYSQL_TLS`, from the server's `Ssl_server_not_after`) when they
+pass. PostgreSQL is not covered: libpq does not expose the server certificate. In the JSON view
+it is `services.<name>.tls_cert_expires_in_seconds`. A cached response reports the remaining
+time correctly, because the cache stores the absolute expiry time. Expired or untrusted
+certificates fail the check outright (verification is on), so this metric is the early warning.
 `check` is one of `mysql`, `postgres`, `pop3`, `imap`, `smtp`, `redis`. When the result cache is
 configured, three more gauges are added: `healthcheck_cache_available` (1 if Redis was
 reachable for the cache), `healthcheck_cache_hit` (1 if this response came from the cache)
@@ -275,8 +288,15 @@ curl -s 'https://www.example.com/metrics.php?format=json' | jq -e .healthy   # e
 - **IMAP**: connects and expects a `* OK` greeting, then sends `LOGOUT`.
 - **SMTP**: expects a `220` greeting, sends `EHLO`, expects a `250` reply, then `QUIT`.
 
-The mail checks do not authenticate and never send mail. STARTTLS is not supported;
-use the `*_TLS` toggles for implicit TLS ports (465/993/995) or plain ports otherwise.
+The mail checks do not authenticate and never send mail. For TLS use either `*_TLS` (implicit
+TLS on 465/993/995) or `*_STARTTLS` (upgrade a plain port: SMTP 587/25, IMAP 143, POP3 110
+via `STLS`); they are mutually exclusive. STARTTLS is strict: the server must offer it, the
+certificate chain and host name are verified against the system trust store, and any refusal,
+missing offer or failed handshake fails the check. It never continues in plaintext. After the
+handshake the check repeats one command over the encrypted channel (`EHLO`, `NOOP`, `QUIT`) so
+a broken channel is caught. Plaintext bytes glued onto the server's go-ahead reply are
+rejected (the STARTTLS injection attack). A private CA must be in the system trust store (or
+PHP's `openssl.cafile`).
 
 ## Prometheus scrape config
 
@@ -300,6 +320,11 @@ groups:
         for: 5m
         annotations:
           summary: "{{ $labels.check }} check failing on {{ $labels.instance }}"
+      - alert: CertificateExpiringSoon
+        expr: healthcheck_tls_cert_expiry_seconds < 14 * 86400
+        for: 1h
+        annotations:
+          summary: "{{ $labels.check }} certificate expires in under 14 days"
       - alert: HealthCheckSlow
         expr: healthcheck_duration_seconds > 2
         for: 10m
@@ -517,6 +542,9 @@ removed afterwards, and it ignores any exporter config on the machine
  cache untrusted     malformed entries, forgery with/without CACHE_SECRET, replay
  cache access        denied requests never touch Redis; per-endpoint keys
  single flight       simultaneous requests on an empty cache share one run
+ starttls            STARTTLS/STLS with a throwaway CA (verification, refusal, injection,
+                     stalled handshake, no plaintext fallback), cert-expiry metric, cache
+                     round trip and CACHE_SECRET coverage of the expiry
  postgres            no-server cases (refused, silent server, missing extension,
                      plaintext warning); OPTIONAL real-server cases if TEST_POSTGRES_HOST,
                      TEST_POSTGRES_USER and TEST_POSTGRES_PASS are set (also TEST_POSTGRES_PORT,
@@ -525,8 +553,9 @@ removed afterwards, and it ignores any exporter config on the machine
                      TEST_MYSQL_PASS are set (optionally TEST_MYSQL_PORT, TEST_MYSQL_DB)
 ```
 
-Not covered: TLS for MySQL, Redis and the mail checks (it needs real certificates; PostgreSQL TLS
-is covered when TEST_POSTGRES_CA is set), and a real
+Not covered: TLS for MySQL and Redis (MySQL's Ssl_server_not_after parsing was checked by hand
+against a real server; mail TLS and STARTTLS use a generated CA; PostgreSQL TLS is covered when
+TEST_POSTGRES_CA is set), and a real
 Redis, MySQL or mail server (the fakes speak just enough of each protocol). The suite refuses
 to run under a web server, so a copy of the repo in a webroot can't be made to execute it.
 

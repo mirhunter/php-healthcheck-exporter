@@ -77,11 +77,15 @@ POP3 / IMAP / SMTP checks with per-check up/down and timing, behind an IP allow 
   miss, never an error. It is used only when `REDIS_HOST` is set explicitly and
   `CACHE_TTL > 0`, uses its own short `CACHE_TIMEOUT`, and is reached only after the allow
   list. Never store credentials, hosts or error text in it; keep `CACHE_SECRET` HMAC
-  verification (`hash_equals`) strict, and keep the cache KEY inside the signed string
+  verification (`hash_equals`) strict, and keep the cache KEY and the `certs` expiries inside the signed string
   (`cache_canonical`), or an entry signed for one site can be replayed under another's key. A cache hit can mask an outage for up to the TTL; say
   so in docs.
 - Mail checks read the greeting only (SMTP also EHLO). No authentication, no mail sent.
-  No STARTTLS; `*_TLS` means implicit TLS with certificate verification.
+  `*_TLS` means implicit TLS with certificate verification; `*_STARTTLS` upgrades a plain port
+  and they are mutually exclusive. STARTTLS must stay strict: the server must offer it, a refusal
+  or failed handshake fails the check (never fall back to plaintext), the chain AND host name are
+  verified, and `starttls_upgrade()` refuses if any plaintext is already buffered (injection).
+  The post-TLS command (EHLO/NOOP/QUIT) proves the encrypted channel works; don't remove it.
 
 ## Output contract
 
@@ -92,6 +96,7 @@ alerts depend on them:
  php_info{version}                     gauge, always 1
  healthcheck_up{check}                 gauge, 1 = ok / 0 = failed   (enabled checks only)
  healthcheck_duration_seconds{check}   gauge, seconds, also for failures
+ healthcheck_tls_cert_expiry_seconds{check}  gauge, seconds to cert expiry (checks that used TLS and passed)
  healthcheck_scrape_duration_seconds   gauge, total
  healthcheck_cache_available           gauge, 1/0  (only when the result cache is configured)
  healthcheck_cache_hit                 gauge, 1/0  (served from cache)
@@ -101,7 +106,8 @@ alerts depend on them:
 `check` is one of `mysql`, `postgres`, `pop3`, `imap`, `smtp`, `redis`. The JSON `cache` block mirrors the
 cache gauges. JSON view (`?format=json`) mirrors it:
 `php_version`, top-level `healthy`, `services.<name>.healthy` (boolean),
-`services.<name>.duration_seconds`, `scrape_duration_seconds`. HTTP status stays 200 even
+`services.<name>.duration_seconds`, optional `services.<name>.tls_cert_expires_in_seconds`,
+`scrape_duration_seconds`. HTTP status stays 200 even
 when a service is down. Prometheus can't ingest booleans, so don't change the text format
 to `true`/`false`.
 

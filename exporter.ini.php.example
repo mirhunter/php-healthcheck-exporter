@@ -57,15 +57,18 @@ return [
     'CHECK_SMTP' => '1',
     'SMTP_HOST'  => 'mail.example.com',
     'SMTP_PORT'  => '25',
-    'SMTP_TLS'   => '0',
+    'SMTP_TLS'   => '0',            // 1 = implicit TLS (465)
+    // 'SMTP_STARTTLS' => '1',      // or: upgrade port 587/25 with STARTTLS (not with SMTP_TLS)
 
     'CHECK_IMAP' => '0',
     'IMAP_HOST'  => 'mail.example.com',
     'IMAP_PORT'  => '993',
     'IMAP_TLS'   => '1',
+    // 'IMAP_STARTTLS' => '1',      // for port 143 instead of IMAP_TLS
 
     'CHECK_POP3' => '0',
     'POP3_HOST'  => 'mail.example.com',
     'POP3_PORT'  => '995',
     'POP3_TLS'   => '1',
+    // 'POP3_STARTTLS' => '1',      // for port 110 (STLS) instead of POP3_TLS
 ];
