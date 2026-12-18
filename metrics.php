@@ -34,7 +34,8 @@ declare(strict_types=1);
  *   CHECK_POP3=1|0    POP3_HOST POP3_PORT(110)    POP3_TLS=1 for implicit TLS (995)
  *   CHECK_IMAP=1|0    IMAP_HOST IMAP_PORT(143)    IMAP_TLS=1 for implicit TLS (993)
  *   CHECK_SMTP=1|0    SMTP_HOST SMTP_PORT(25)     SMTP_TLS=1 for implicit TLS (465)
- *   CHECK_TIMEOUT=5   per-check timeout in seconds
+ *   SMTP_EHLO         name announced in EHLO (default: this host's name)
+ *   CHECK_TIMEOUT=5   per-check timeout in seconds (1-60)
  *
  * Checks are off unless their CHECK_* toggle is truthy.
  */
@@ -55,6 +56,23 @@ function harden_headers(): void
 function log_safe(string $s): string
 {
     return substr((string)preg_replace('/[^\x20-\x7E]/', '?', $s), 0, 200);
+}
+
+/** Log a configuration warning once per PHP process (long-lived workers don't flood the log). */
+function warn_once(string $msg): void
+{
+    static $seen = [];
+    if (!isset($seen[$msg])) {
+        $seen[$msg] = true;
+        error_log('healthcheck: warning: ' . $msg);
+    }
+}
+
+/** True for localhost and 127.0.0.0/8 / ::1: traffic that never leaves this machine. */
+function is_loopback_host(string $host): bool
+{
+    $h = strtolower(trim($host, '[]'));
+    return $h === 'localhost' || ($h !== '' && (ip_in_cidr($h, '127.0.0.0/8') || ip_in_cidr($h, '::1')));
 }
 
 /** Per-check deadline (set by open_socket); bounds servers that drip replies forever. */
@@ -82,14 +100,26 @@ function file_config(): array
             ? [getenv('HEALTHCHECK_CONFIG')]
             : ['/etc/healthcheck/exporter.ini.php', __DIR__ . '/exporter.ini.php'];
         foreach ($paths as $path) {
-            if (!is_file($path) || !is_readable($path)) {
+            if (!is_file($path)) {
                 continue; // also rejects URL wrappers and directories
+            }
+            if (!is_readable($path)) {
+                // Do NOT fall through to a later path: that could be a stale config with a
+                // different allow list. Fail closed instead.
+                error_log("healthcheck: config $path exists but is not readable by this user");
+                break;
             }
             // POSIX only: Windows reports every file as 0666, which would always trip this.
             $perms = DIRECTORY_SEPARATOR === '/' ? @fileperms($path) : false;
             if ($perms !== false && ($perms & 0002)) {
                 error_log("healthcheck: refusing world-writable config $path");
                 break; // fail closed: empty config => ALLOW_IPS empty => 403
+            }
+            if ($perms !== false && ($perms & 0020)) {
+                warn_once("config $path is group-writable; anyone in that group can run code as this user");
+            }
+            if ($perms !== false && ($perms & 0004)) {
+                warn_once("config $path is world-readable; it holds credentials (chmod 640)");
             }
             try {
                 $r = include $path;
@@ -182,6 +212,9 @@ function check_mysql(int $timeout): void
     // (chain + hostname) unless MYSQL_SSL_VERIFY is off. MYSQL_SSL_CA is a CA bundle file;
     // without it the system trust store is used.
     $tls = env_bool('MYSQL_TLS');
+    if (!$tls && env_str('MYSQL_PASS') !== '' && !is_loopback_host(env_str('MYSQL_HOST', '127.0.0.1'))) {
+        warn_once('MYSQL_PASS is sent without TLS to a non-loopback host (set MYSQL_TLS=1)');
+    }
     $flags = 0;
     if ($tls) {
         $ca = env_str('MYSQL_SSL_CA');
@@ -275,10 +308,15 @@ function check_smtp(int $timeout): void
     if (strncmp($banner, '220', 3) !== 0) {
         throw new RuntimeException("bad banner: $banner");
     }
-    fwrite($fp, 'EHLO ' . (gethostname() ?: 'localhost') . "\r\n");
-    $ehlo = read_reply($fp, true);
-    if (strncmp($ehlo, '250', 3) !== 0) {
-        throw new RuntimeException("bad EHLO reply: $ehlo");
+    // SMTP_EHLO overrides the name we announce (default: this machine's hostname).
+    $ehlo = env_str('SMTP_EHLO');
+    if (!preg_match('/^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$/', $ehlo)) {
+        $ehlo = gethostname() ?: 'localhost';
+    }
+    fwrite($fp, "EHLO $ehlo\r\n");
+    $reply = read_reply($fp, true);
+    if (strncmp($reply, '250', 3) !== 0) {
+        throw new RuntimeException("bad EHLO reply: $reply");
     }
     fwrite($fp, "QUIT\r\n");
     fclose($fp);
@@ -354,6 +392,9 @@ function redis_cmd($fp, array $args, int $timeout)
 function redis_connect(int $timeout)
 {
     $tls = env_bool('REDIS_TLS');
+    if (!$tls && env_str('REDIS_PASS') !== '' && !is_loopback_host(env_str('REDIS_HOST', '127.0.0.1'))) {
+        warn_once('REDIS_PASS is sent without TLS to a non-loopback host (set REDIS_TLS=1)');
+    }
     $ssl = [];
     if ($tls) {
         $ssl = ['verify_peer' => true, 'verify_peer_name' => true];
@@ -569,6 +610,12 @@ function get_results(array $checks, int $timeout): array
         return [run_checks($checks, $names, $timeout), null];
     }
 
+    $secret = env_str('CACHE_SECRET');
+    if ($secret === '') {
+        warn_once('result cache is on without CACHE_SECRET: anyone who can write to this Redis can forge "all up" results');
+    } elseif (strlen($secret) < 16) {
+        warn_once('CACHE_SECRET is shorter than 16 characters; use a long random value');
+    }
     $cto = cache_timeout();
     $state = ['available' => false, 'hit' => false, 'age' => 0];
     $fp = null;
@@ -766,7 +813,8 @@ if (!client_allowed()) {
 }
 
 $scrapeStart = microtime(true);
-$timeout = max(1, (int)env_str('CHECK_TIMEOUT', '5'));
+// Capped so a typo can't pin a web worker for hours (5 checks run one after another).
+$timeout = min(60, max(1, (int)env_str('CHECK_TIMEOUT', '5')));
 
 $checks = [
     'mysql' => 'check_mysql',

@@ -76,7 +76,7 @@ error, or does not return an array is logged to the PHP error log and treated as
                                us the client address via a header. Empty = never.
  PROXY_HEADER     X-Forwarded- Header carrying the client IP when behind a trusted
                   For          proxy (e.g. CF-Connecting-IP, X-Real-IP).
- CHECK_TIMEOUT    5            Per-check timeout in seconds.
+ CHECK_TIMEOUT    5            Per-check timeout in seconds (1-60; larger values are capped).
 
  CHECK_MYSQL      off          1/true/yes/on enables the check.
  MYSQL_HOST       127.0.0.1
@@ -110,6 +110,8 @@ error, or does not return an array is logged to the PHP error log and treated as
  SMTP_HOST        127.0.0.1
  SMTP_PORT        25
  SMTP_TLS         off          1 = implicit TLS (port 465)
+ SMTP_EHLO        (hostname)   Name announced in EHLO; set it to avoid sending this
+                               machine's real hostname to the mail server.
 
  CHECK_IMAP       off
  IMAP_HOST        127.0.0.1
@@ -189,8 +191,9 @@ once per TTL.
   unsigned, tampered or wrong-secret entry is then ignored. The signature also covers the
   cache key, so a validly signed entry copied from another site's key (same Redis, same
   secret, same set of checks) is rejected too. Without it, a well-formed forged
-  entry is accepted (tested). Also use `REDIS_PASS`, and `REDIS_TLS=1` for any Redis that is
-  not on `127.0.0.1` or a trusted link.
+  entry is accepted (tested), and a warning is logged once per PHP process. A secret shorter
+  than 16 characters is also warned about. Also use `REDIS_PASS`, and `REDIS_TLS=1` for any
+  Redis that is not on `127.0.0.1` or a trusted link.
 - **Least-privilege Redis user (recommended).** The exporter needs only `PING`, `SELECT`,
   `GETRANGE`, `SET` and `DEL`, on its own key prefix. On Redis 6+:
 
@@ -319,7 +322,13 @@ groups:
   the check is rejected before any connection to MySQL or the mail servers is made.
 - **Credentials.** `MYSQL_PASS` lives in `exporter.ini.php`. Keep it `chmod 640`, owned
   by root and the web group, and never commit it (`.gitignore` already excludes it).
-  Prefer `/etc/healthcheck/exporter.ini.php` outside the webroot when you can.
+  Prefer `/etc/healthcheck/exporter.ini.php` outside the webroot when you can. A
+  world-writable config is refused; a world-readable or group-writable one is served but
+  logged as a warning (once per process). A config that exists but cannot be read by the web
+  user is treated as broken (403), never skipped in favour of a later path.
+- **Plaintext credentials.** Without `MYSQL_TLS` / `REDIS_TLS`, passwords cross the network
+  in the clear. A warning is logged (once per process) when a password is set without TLS for
+  a host other than localhost / 127.0.0.0/8 / ::1. The password itself is never logged.
 - **Least privilege.** Use a dedicated MySQL user that can connect and nothing else;
   `SELECT 1` needs no grants.
 - **Config is code.** The config file is executable PHP. Anyone who can write it can run

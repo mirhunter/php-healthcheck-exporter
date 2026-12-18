@@ -284,6 +284,7 @@ function serve(string $kind, array $a): void
         exit(1);
     }
     $conns = "$dir/$kind-$port.conns";
+    $GLOBALS['ehlo_file'] = "$dir/$kind-$port.ehlo";
     touch("$dir/$kind-$port.ready");
     if ($kind === 'redis') {
         serve_redis($srv, $conns, $mode, $extra);
@@ -333,7 +334,10 @@ function serve_mail($c, string $kind, string $mode): void
     }
     if ($kind === 'smtp') {
         fwrite($c, "220 fake ready\r\n");
-        fgets($c, 512);
+        $ehloLine = (string)fgets($c, 512);
+        if (isset($GLOBALS['ehlo_file'])) {
+            file_put_contents($GLOBALS['ehlo_file'], $ehloLine, FILE_APPEND);
+        }
         fwrite($c, "250 ok\r\n");
         fgets($c, 512);
     } elseif ($kind === 'pop3') {
@@ -802,6 +806,81 @@ function t_config(): void
         $r['code'] === 200 && stripos($r['body'], 'warning') === false && stripos($r['body'], 'undefined') === false);
 }
 
+function t_hardening(): void
+{
+    $tmp = $GLOBALS['T']['tmp'];
+    $root = dirname(__DIR__);
+    $ok = cfg_file(['ALLOW_IPS' => '127.0.0.1', 'CHECK_TIMEOUT' => '2']);
+
+    // --- config file permissions (POSIX only) ---
+    if (is_windows()) {
+        skip('config permission warnings', 'POSIX permissions only');
+    } else {
+        foreach ([[0644, 'world-readable', true], [0640, 'world-readable', false], [0660, 'group-writable', true], [0640, 'group-writable', false]] as [$mode, $word, $want]) {
+            $f = "$tmp/perm-" . decoct($mode) . '-' . $word . '.ini.php';
+            file_put_contents($f, $ok);
+            chmod($f, $mode);
+            $r = probe(['HEALTHCHECK_CONFIG' => $f]);
+            check(sprintf('config mode %o: %s warning %s, still served', $mode, $word, $want ? 'logged' : 'absent'),
+                $r['code'] === 200 && (strpos($r['log'], $word) !== false) === $want, $r['log']);
+        }
+        if (function_exists('posix_geteuid') && posix_geteuid() === 0) {
+            skip('unreadable config fails closed', 'running as root can read everything');
+        } else {
+            $f = "$tmp/unreadable.ini.php";
+            file_put_contents($f, $ok);
+            chmod($f, 0000);
+            $r = probe(['HEALTHCHECK_CONFIG' => $f]);
+            check('config that exists but is unreadable: 403 and logged (never silently skipped)',
+                $r['code'] === 403 && strpos($r['log'], 'not readable') !== false, $r['log']);
+            chmod($f, 0600);
+        }
+    }
+
+    // --- CHECK_TIMEOUT is capped (a full-length test would take a minute, so check the rule) ---
+    check('CHECK_TIMEOUT is capped at 60 s',
+        preg_match('/min\(60,\s*max\(1,\s*\(int\)env_str\(\'CHECK_TIMEOUT\'/', (string)file_get_contents("$root/metrics.php")) === 1);
+
+    // --- result cache without / with a weak CACHE_SECRET ---
+    $smtp = start_fake('smtp');
+    $redis = start_fake('redis', 'secret');
+    $r = probe(cache_env($smtp, $redis));
+    check('cache on without CACHE_SECRET: warning logged', $r['code'] === 200 && strpos($r['log'], 'without CACHE_SECRET') !== false, $r['log']);
+    $r = probe(cache_env($smtp, $redis, ['CACHE_SECRET' => 'short']));
+    check('short CACHE_SECRET: warning logged', strpos($r['log'], 'shorter than 16') !== false, $r['log']);
+    $r = probe(cache_env($smtp, $redis, ['CACHE_SECRET' => str_repeat('k', 32)]));
+    check('long CACHE_SECRET: no cache-secret warning', $r['code'] === 200 && strpos($r['log'], 'CACHE_SECRET') === false, $r['log']);
+
+    // --- password sent without TLS to a non-loopback host (192.0.2.1 is reserved, never answers) ---
+    $base = ['ALLOW_IPS' => '127.0.0.1', 'CHECK_TIMEOUT' => '1', 'CACHE_TTL' => '0'];
+    if (extension_loaded('mysqli')) {
+        $m = $base + ['CHECK_MYSQL' => '1', 'MYSQL_PASS' => 'x', 'MYSQL_USER' => 'u'];
+        $r = probe($m + ['MYSQL_HOST' => '192.0.2.1']);
+        check('mysql password without TLS to a remote host: warning logged', strpos($r['log'], 'MYSQL_PASS is sent without TLS') !== false, $r['log']);
+        $r = probe($m + ['MYSQL_HOST' => '127.0.0.1', 'MYSQL_PORT' => (string)free_port()]);
+        check('mysql password to loopback: no warning', strpos($r['log'], 'without TLS') === false, $r['log']);
+        $r = probe($m + ['MYSQL_HOST' => '192.0.2.1', 'MYSQL_TLS' => '1']);
+        check('mysql password with MYSQL_TLS=1: no warning', strpos($r['log'], 'without TLS') === false, $r['log']);
+        check('the password itself never reaches the log', strpos($r['log'], "'x'") === false);
+    } else {
+        skip('mysql plaintext-password warning', 'mysqli not loaded');
+    }
+    $rd = $base + ['CHECK_REDIS' => '1', 'REDIS_PASS' => 'x'];
+    $r = probe($rd + ['REDIS_HOST' => '192.0.2.1']);
+    check('redis password without TLS to a remote host: warning logged', strpos($r['log'], 'REDIS_PASS is sent without TLS') !== false, $r['log']);
+    $r = probe($rd + ['REDIS_HOST' => '127.0.0.1', 'REDIS_PORT' => (string)free_port()]);
+    check('redis password to loopback: no warning', strpos($r['log'], 'without TLS') === false, $r['log']);
+
+    // --- SMTP_EHLO ---
+    $env = ['ALLOW_IPS' => '127.0.0.1', 'CHECK_TIMEOUT' => '2', 'CHECK_SMTP' => '1', 'SMTP_HOST' => '127.0.0.1'];
+    foreach ([['mon.example.org', "EHLO mon.example.org\r\n"], ['bad name;x', 'EHLO ' . (gethostname() ?: 'localhost') . "\r\n"]] as [$val, $want]) {
+        $f = start_fake('smtp');
+        $r = probe($env + ['SMTP_PORT' => (string)$f['port'], 'SMTP_EHLO' => $val]);
+        $got = (string)@file_get_contents(dirname($f['conns']) . '/smtp-' . $f['port'] . '.ehlo');
+        check("SMTP_EHLO='$val': sent " . trim($want), $got === $want && metric($r['body'], 'healthcheck_up{check="smtp"}') === 1.0, trim($got));
+    }
+}
+
 function t_redis_check(): void
 {
     $redis = start_fake('redis', 'secret', ['hcuser:aclpass']);
@@ -1098,7 +1177,7 @@ $sections = [
     'headers' => 't_headers', 'output' => 't_output', 'mail checks' => 't_mail_checks',
     'hostile backends' => 't_hostile_backends', 'config' => 't_config', 'redis check' => 't_redis_check',
     'cache' => 't_cache', 'cache untrusted' => 't_cache_untrusted', 'cache access' => 't_cache_access',
-    'single flight' => 't_single_flight', 'mysql' => 't_mysql',
+    'single flight' => 't_single_flight', 'mysql' => 't_mysql', 'hardening' => 't_hardening',
 ];
 
 $filter = null;
